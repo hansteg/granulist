@@ -6,7 +6,9 @@
  * JITTER, SPREAD, REVERSE, DETUNE; never a read outside the sound, at the extremes too: run it under ASan), silence
  * when nothing is latched, shedding, the reverb, the LFO page, the player, the settings record. Screens in
  * build/shots/. Prove each new check can fail (break the code once, watch it go red).
- *   cc -O1 -Ibuild/gen -Ifirmware/src -Ifirmware/app -Itests -o build/host/app_test tests/app_test.c -lm
+ * Its sounds are tests/samples/ (DX100_Deep2.aif, inside.wav), not samples/: tests/run_tests.sh makes their header.
+ *   python3 tools/gen_sample.py tests/samples build/gen_test/sample_data.h
+ *   cc -O1 -Ibuild/gen_test -Ibuild/gen -Ifirmware/src -Ifirmware/app -Itests -o build/host/app_test tests/app_test.c -lm
  *   build/host/app_test */
 #include "host_platform.h"
 #include <math.h>

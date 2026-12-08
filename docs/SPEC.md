@@ -16,7 +16,9 @@ Hz (windowed sinc, 64 phases, 16 taps a side, cut-off 4.9 kHz), normalised to 0.
 than 512 samples: padded. All of them one after the other in SMP[], at most 490000 bytes together (44.4 s; the image
 is 581 564 B at most, the app and platform ~85 KB): a file that does not fit is cut, the ones after it left out, with
 a line in the build's output. Per sound: SMP_OFF, SMP_LEN, SMP_NAME (12 characters), SMP_SRC_MS, SMP_OVER (1024 peak
-bins for the waveform). `samples/DX100_Deep2.aif` (9.3 s) and `samples/inside.wav` (34.5 s): 483049 bytes.
+bins for the waveform). Now: `DX100_Deep2.aif` (2.3 s), `DX100_Gurgel1.aif` (3.6 s), `DX100_Hoelle.aif` (8.6 s):
+159488 bytes, 14.5 s. The host test uses its own fixed sounds, `tests/samples/` (an older DX100_Deep2.aif, 9.3 s, and
+inside.wav, 34.5 s: 43.8 s, near the limit), so samples/ can change freely.
 
 ## Controls
 

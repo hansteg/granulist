@@ -27,7 +27,11 @@ OUT=build/host
 mkdir -p "$OUT"
 export AC79_SDK="${AC79_SDK:-$HOME/fw-AC79_AIoT_SDK}"
 CC="${CC:-cc} -O1 -ffp-contract=off -Wall -Wno-unused-function"
-APP_FLAGS="-Ibuild/gen -Ifirmware/src -Ifirmware/app -Itests"
+# the app test reads its own sounds (tests/samples/: fixed, so its checks hold whatever samples/ holds); its
+# sample_data.h comes first on the include path, the rest from build/gen
+mkdir -p build/gen_test
+python3 tools/gen_sample.py tests/samples build/gen_test/sample_data.h >/dev/null || exit 1
+APP_FLAGS="-Ibuild/gen_test -Ibuild/gen -Ifirmware/src -Ifirmware/app -Itests"
 fail=0
 run() { echo "== $1"; shift; "$@" || fail=1; }
 
