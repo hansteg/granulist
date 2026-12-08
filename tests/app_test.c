@@ -10,6 +10,7 @@
  *   build/host/app_test */
 #include "host_platform.h"
 #include <math.h>
+#include <stddef.h>
 
 static int failed;
 static void check(const char *what, int ok)
@@ -127,6 +128,24 @@ static void quiet(void)                          /* every voice gone, the settin
 }
 
 
+static uint32_t IN;                              /* inside.wav's place among the sounds (the louder tests use it) */
+
+static uint32_t sound_named(const char *name)
+{
+    uint32_t k;
+    for (k = 0; k < SMP_SOUNDS; k++)
+        if (str_eq(SMP_NAME[k], name))
+            return k;
+    return 0;
+}
+
+static void part(uint32_t k, uint32_t a, uint32_t b)   /* sound k, START and END in 0.1 % of it */
+{
+    set.sound = (uint8_t)k;
+    set.p_start[k] = (uint32_t)((uint64_t)SMP_LEN[k] * a / 1000u);
+    set.p_end[k] = (uint32_t)((uint64_t)SMP_LEN[k] * b / 1000u);
+}
+
 static uint32_t live(void)                       /* grains sounding now */
 {
     uint32_t k, n = 0;
@@ -152,15 +171,19 @@ static void screen(void)
     check("lazy: nothing changed, nothing sent to the panel", host_blits == 0u);
     frames(200);
     check("the power-on note ends", !msg_on());
-    check("the defaults: the whole sound, 100 ms grains x 4, SCAN 5 %", set.g_start == 0u && set.g_end == G_POS_MAX &&
-          G_SIZE_MS[set.g_size] == 100u && set.g_dens == 4u && G_SCAN_PCT[set.g_scan] == 5u);
+    check("the defaults: sound 1, every sound whole, 100 ms grains x 4, SCAN 5 %",
+          set.sound == 0u && set.p_start[0] == 0u && set.p_end[0] == SMP_LEN[0] && set.p_start[IN] == 0u &&
+          set.p_end[IN] == SMP_LEN[IN] && G_SIZE_MS[set.g_size] == 100u && set.g_dens == 4u &&
+          G_SCAN_PCT[set.g_scan] == 5u);
+    set.sound = (uint8_t)IN;
     host_turn(EN_K1, 50);
     host_turn(EN_K2, -60);
     host_turn(EN_K3, 99);
     host_turn(EN_K4, -99);
     host_frame();
     check("MAIN: KNOB 1..4: START 25 %, END 70 %, SIZE 1 s, DENSITY 1 (clamped)",
-          set.g_start == 250u && set.g_end == 700u && G_SIZE_MS[set.g_size] == 1000u && set.g_dens == 1u);
+          set.p_start[IN] == 50u * (SMP_LEN[IN] / 200u) && set.p_end[IN] == SMP_LEN[IN] - 60u * (SMP_LEN[IN] / 200u) &&
+          G_SIZE_MS[set.g_size] == 1000u && set.g_dens == 1u);
     {
         char a[16], b[16], c[16];
         uint32_t max;
@@ -202,12 +225,11 @@ static void screen(void)
 /* ---------------------------------------------------------------- grains --- */
 static void grains(void)
 {
-    uint32_t i, k, s, e;
+    uint32_t i, k, s, e, lo, hi;
     quiet();
     render(SEC / 2u);
     check("nothing latched: exact silence, no grains", peak(0, SEC / 2u) == 0 && live() == 0u);
-    set.g_start = 250;                           /* the louder passage */
-    set.g_end = 350;
+    part(IN, 250, 350);                          /* the louder passage */
     host_frame();
     key(13);
     render(SEC);
@@ -263,8 +285,7 @@ static void grains(void)
     render(SEC * 2u);
 
     /* SCAN: frozen, then 100 % of real time */
-    set.g_start = 0;
-    set.g_end = G_POS_MAX;
+    part(IN, 0, 1000);
     set.g_scan = 0;
     host_frame();
     {
@@ -279,13 +300,12 @@ static void grains(void)
         check("SCAN 100 %: a second of the sound a second", abs((int32_t)((snd.head - h0) >> POS_Q) - (int32_t)SMP_RATE) < 30);
     }
     /* START..END: grains begin inside (JITTER 0); SCAN wraps at END */
-    set.g_start = 400;
-    set.g_end = 450;
+    part(IN, 400, 450);
     set.g_jitter = 0;
     set.g_scan = 14;                             /* 200 % */
     host_frame();
     key(13);
-    snd_window(&s, &e);
+    snd_window(&s, &e, &lo, &hi);
     {
         uint32_t bad = 0, n = 0;
         for (i = 0; i < 6000u; i++) {
@@ -355,7 +375,7 @@ static void grains(void)
     /* the extremes, for ASan: the longest grains, the highest pitch, backwards and forwards, at both ends */
     {
         static const uint16_t W[3][2] = {{0, 5}, {995, 1000}, {0, 1000}};
-        uint32_t w;
+        uint32_t w, snd_k, out = 0;
         set.g_size = (uint8_t)(G_SIZE_N - 1u);
         set.g_dens = G_DENS_MAX;
         set.g_rev = 50;
@@ -373,14 +393,23 @@ static void grains(void)
         key(0);                                  /* -39: an eighth */
         press(B_OCTUP);
         press(B_OCTUP);
-        for (w = 0; w < 3u; w++) {
-            set.g_start = W[w][0];
-            set.g_end = W[w][1];
-            host_frame();
-            render(SEC * 2u);
-        }
-        check("the extremes (1 s grains, 8 x and 1/8, backwards, at both ends): grains, no stray reads (ASan)",
-              snd.pub_spawned > 0u && peak(0, SEC * 2u) < 32767);
+        for (snd_k = 0; snd_k < SMP_SOUNDS; snd_k++)   /* every sound: its ends touch the next one's */
+            for (w = 0; w < 3u; w++) {
+                part(snd_k, W[w][0], W[w][1]);
+                host_frame();
+                render(SEC + SEC / 4u);          /* the last window's grains (1 s) end */
+                for (i = 0; i < 1378u; i++) {
+                    host_render(buf, CTL);
+                    for (k = 0; k < NG; k++)     /* every grain reads inside the chosen sound */
+                        if (snd.g[k].on && ((snd.g[k].pos >> POS_Q) < SMP_OFF[snd_k] ||
+                                            (snd.g[k].pos >> POS_Q) + 1u >= SMP_OFF[snd_k] + SMP_LEN[snd_k]))
+                            out++;
+                }
+                render(SEC);
+            }
+        check("the extremes (1 s grains, 8 x and 1/8, backwards, at both ends of every sound): grains, no stray reads "
+              "(ASan)", snd.pub_spawned > 0u && peak(0, SEC) < 32767);
+        check("... every grain inside its own sound (never into the next)", out == 0u);
         check("... 16 overlapping, 3 keys: below full scale", peak(0, SEC * 2u) < 32767);
         press(B_HOME);
         render(SEC * 2u);
@@ -410,6 +439,133 @@ static void grains(void)
     quiet();
 }
 
+/* ------------------------------------------------------------ WAVE page --- */
+static void wave_page(void)
+{
+    uint32_t i, k, vs, span, p0, other;
+    quiet();
+    audio_cpu_q8 = 0;
+    frames(120);                                 /* (the earlier tests' messages and CPU figure gone: clean shots) */
+    press(B_SCL);
+    check("SEL: the WAVE page, its LED lit", ui.page == PG_WAVE && host_led[panel.btn[B_SCL]]);
+    frames(2);
+    lint("layout lint: the WAVE page");
+    host_png("build/shots/wave.png");
+    host_turn(EN_K4, 99);
+    host_frame();
+    check("KNOB 4: the last sound (clamped)", set.sound == SMP_SOUNDS - 1u);
+    host_turn(EN_K4, -99);
+    host_frame();
+    check("KNOB 4: back to the first", set.sound == 0u);
+    set.sound = (uint8_t)IN;
+    host_frame();
+    {
+        char t[16];
+        uint32_t max;
+        knob_text(t, 3, knob_val(3, &max));
+        check("SOUND shows \"n OF m\"", t[0] == (char)('1' + IN) && str_len(t) > 3u);
+    }
+    /* each sound its own START and END */
+    other = IN ? 0u : 1u;
+    if (SMP_SOUNDS > 1u) {
+        uint32_t keep = set.p_start[other];
+        host_turn(EN_K1, 20);
+        host_frame();
+        check("START on one sound leaves the other's", set.p_start[IN] > 0u && set.p_start[other] == keep);
+    }
+    /* zoom: the view narrows around the marker last turned; START's step narrows with it */
+    set.p_start[IN] = SMP_LEN[IN] / 3u;
+    ui.focus = 0;
+    wave_view(&vs, &span);
+    check("ZOOM 1x: the whole sound in view", vs == 0u && span == SMP_LEN[IN]);
+    host_turn(EN_K3, 3);
+    host_frame();
+    wave_view(&vs, &span);
+    check("ZOOM 8x: an eighth, START in the middle", ui.zoom == 3u && span == SMP_LEN[IN] >> 3 &&
+                                                     vs + span / 2u == SMP_LEN[IN] / 3u);
+    p0 = set.p_start[IN];
+    host_turn(EN_K1, 1);
+    host_frame();
+    check("ZOOM 8x: a detent moves START 1/120 of the view", set.p_start[IN] - p0 == span / 120u);
+    lint("layout lint: the WAVE page zoomed in");
+    host_turn(EN_K3, 99);
+    host_frame();
+    wave_view(&vs, &span);
+    p0 = set.p_start[IN];
+    host_turn(EN_K1, -1);
+    host_frame();
+    check("ZOOM 256x: the view about 0.1 s of 34.5, a detent a few samples",
+          ui.zoom == ZOOM_MAX && span == SMP_LEN[IN] >> 8 && p0 - set.p_start[IN] == span / 120u &&
+          span / 120u < 16u);
+    {
+        char t[16];
+        uint32_t max;
+        knob_text(t, 0, knob_val(0, &max));
+        check("zoomed in: START to the millisecond (\"11.5xx s\")", t[str_len(t) - 6u] == '.' && t[0] == '1');
+        if (t[str_len(t) - 6u] != '.')
+            printf("  (%s)\n", t);
+    }
+    /* the waveform: drawn from the sound itself when zoomed in, from the overview at 1x; never empty where it sounds */
+    part(IN, 250, 350);
+    ui.focus = 0;
+    host_frame();
+    for (k = 0, i = 0; i < WAVE_W; i++)
+        k += ui.col[i] > 5u;
+    check("ZOOM 256x in the loud passage: the columns have peaks", k > WAVE_W / 2u);
+    host_png("build/shots/wave_zoom.png");
+    host_turn(EN_K3, -99);
+    host_frame();
+    for (k = 0, i = 0; i < WAVE_W; i++)
+        k += ui.col[i] > 5u;
+    check("ZOOM 1x: the whole sound's peaks", k > WAVE_W / 2u);
+    /* the reading position moves on the strip; nothing else is redrawn for it */
+    set.g_scan = 12;                             /* 100 % */
+    key(13);
+    render(SEC / 2u);
+    frames(16);
+    {   /* (host_blits and host_pixels count one frame: summed here) */
+        uint32_t n = 0, most = 0;
+        for (i = 0; i < 64u; i++) {
+            host_render(buf, 22u * CTL);             /* ~16 ms of audio, then the main loop */
+            host_frame();
+            n += host_blits;
+            most = host_pixels > most ? host_pixels : most;
+        }
+        check("the reading position moves: the strip redrawn, never the waveform",
+              n > 0u && n <= 16u && most < WAVE_W * WAVE_H);   /* (the strip, and the band's CPU figure) */
+        if (!n || n > 16u || most >= WAVE_W * WAVE_H)
+            printf("  (%u blits, %u pixels at most)\n", n, most);
+    }
+    key(13);
+    set.g_scan = 0;
+    frames(4);
+    for (k = 0, i = 0; i < 16u; i++) {
+        host_frame();
+        k += host_blits;
+    }
+    check("lazy: the WAVE page unchanged, nothing sent", k == 0u);
+    /* switching sounds: the grains go to the new sound */
+    if (SMP_SOUNDS > 1u) {
+        uint32_t bad = 0;
+        part(other, 0, 1000);
+        set.p_start[other] = 0;
+        key(13);
+        render(SEC * 2u);                        /* the old sound's last grains end (SIZE 100 ms) */
+        for (i = 0; i < 800u; i++) {
+            host_render(buf, CTL);
+            for (k = 0; k < NG; k++)
+                if (snd.g[k].on && ((snd.g[k].pos >> POS_Q) < SMP_OFF[other] ||
+                                    (snd.g[k].pos >> POS_Q) >= SMP_OFF[other] + SMP_LEN[other]))
+                    bad++;
+        }
+        check("another sound chosen: every grain reads it", bad == 0u && live() > 0u);
+        key(13);
+    }
+    press(B_SCL);
+    check("SEL again: MAIN", ui.page == PG_MAIN && !host_led[panel.btn[B_SCL]]);
+    quiet();
+}
+
 /* ---------------------------------------------------------------- reverb --- */
 static void reverb(void)
 {
@@ -422,8 +578,7 @@ static void reverb(void)
     check("FX page: KNOB 1: level 40", set.rv_level == 40u);
     lint("layout lint: the reverb page");
     press(B_FX);
-    set.g_start = 250;
-    set.g_end = 350;
+    part(IN, 250, 350);
     set.g_size = 3;                              /* 50 ms grains: gone soon after the key */
     host_frame();
     key(13);
@@ -772,8 +927,10 @@ static void record(void)
 {
     host_boot();
     set_defaults();
-    set.g_start = 123;
-    set.g_end = 456;
+    set.sound = (uint8_t)IN;
+    set.p_start[IN] = 12345;
+    set.p_end[IN] = 45678;
+    set.p_end[0] = 999;
     set.g_size = 7;
     set.g_dens = 9;
     set.g_scan = 2;
@@ -787,7 +944,8 @@ static void record(void)
     check("SAVE: saved", ui.saved == 1);
     set_defaults();
     data_load();
-    check("power-on: the saved settings", set.g_start == 123u && set.g_end == 456u && set.g_size == 7u &&
+    check("power-on: the saved settings", set.sound == IN && set.p_start[IN] == 12345u && set.p_end[IN] == 45678u &&
+                                          set.p_end[0] == 999u && set.g_size == 7u &&
                                           set.g_dens == 9u && set.g_scan == 2u && set.g_jitter == 44u &&
                                           set.g_rev == 15u && set.g_detune == 20u && set.lfo_rate == 5u &&
                                           set.pl_int == 5u);
@@ -795,20 +953,36 @@ static void record(void)
     frames(40);
     host_press(B_SAVE, 0);
     host_frame();
-    check("SAVE held: the defaults, not saved", set.g_start == 0u && set.g_dens == 4u);
+    check("SAVE held: the defaults, not saved", set.p_start[IN] == 0u && set.sound == 0u && set.g_dens == 4u);
     {
         settings_t bad;
         memset(&bad, 0xEE, sizeof bad);
         store_save(SET_SLOT, APP_ID, &bad, sizeof bad);
         data_load();
-        check("a damaged record: every value clamped", set.g_start <= G_POS_MAX && set.g_end <= G_POS_MAX &&
+        check("a damaged record: every value clamped", set.sound < SMP_SOUNDS && set.p_start[0] <= SMP_LEN[0] &&
+                                                       set.p_end[IN] <= SMP_LEN[IN] &&
                                                        set.g_size < G_SIZE_N && set.g_dens >= 1u &&
                                                        set.g_dens <= G_DENS_MAX && set.g_scan < G_SCAN_N &&
                                                        set.g_jitter <= 100u && set.g_detune <= G_DETUNE_MAX &&
                                                        set.oct >= -2 && set.oct <= 2 && set.pl_int <= PL_INT_MAX);
         store_save(SET_SLOT, 0x7A13ED0Fu, &bad, sizeof bad);   /* Thirteen's id */
         data_load();
-        check("another app's record (Thirteen's): the defaults", set.g_dens == 4u && set.g_end == G_POS_MAX);
+        check("another app's record (Thirteen's): the defaults", set.g_dens == 4u && set.p_end[0] == SMP_LEN[0]);
+    }
+    {   /* a v1.0 record (version 1, one sound, START and END in 0.1 %): sound 1 gets them, the rest the defaults */
+        settings_t old;
+        memset(&old, 0, sizeof old);
+        old.ver = 1;
+        old.g_start = 250;
+        old.g_end = 500;
+        old.g_size = 3;
+        old.g_dens = 2;
+        old.oct = 1;
+        store_save(SET_SLOT, APP_ID, &old, (uint32_t)offsetof(settings_t, sound));
+        data_load();
+        check("a v1.0 record: its START 25 %, END 50 % now sound 1's; its other values; sound 1 chosen",
+              set.p_start[0] == SMP_LEN[0] / 4u && set.p_end[0] == SMP_LEN[0] / 2u && set.g_size == 3u &&
+              set.g_dens == 2u && set.oct == 1 && set.sound == 0u && set.p_end[IN] == SMP_LEN[IN]);
     }
 }
 
@@ -816,8 +990,10 @@ int main(void)
 {
     if (system("mkdir -p build/shots") != 0)
         return 1;
+    IN = sound_named("INSIDE");
     screen();
     grains();
+    wave_page();
     reverb();
     lfo_page();
     player();

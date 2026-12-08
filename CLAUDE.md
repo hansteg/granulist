@@ -1,7 +1,7 @@
 # Granulist
 
-A granular drone machine in 13EDO around C4 = 261.63 Hz: one sound built in from `samples/*.wav` (converted by
-`tools/gen_sample.py`), up to 24 grains pitched by 27 latching keys, START/END/SIZE/DENSITY/SCAN, jitter, spread,
+A granular drone machine in 13EDO around C4 = 261.63 Hz: up to 8 sounds built in from `samples/` (WAV, AIFF; converted by
+`tools/gen_sample.py`, ~44 s together), a WAVE page with zoom, up to 24 grains pitched by 27 latching keys, START/END/SIZE/DENSITY/SCAN, jitter, spread,
 reverse, detune, a low-pass with an LFO, a plate reverb, a random player.
 
 Custom firmware for the M-VAVE FM-1, made from the FM-1 Firmware Kit: Felucca's platform (GPL-3.0-only, via

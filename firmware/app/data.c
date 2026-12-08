@@ -7,7 +7,8 @@
 #include "tables_data.h"
 #include "sample_data.h"
 
-enum { W_SINE };                 /* (the LFOs' sine: WT[W_SINE][0]) */
+enum { W_SINE };
+#define SND_MAX 8u               /* sounds the settings keep START and END for (tools/gen_sample.py SND_MAX) */                 /* (the LFOs' sine: WT[W_SINE][0]) */
 
 /* the stored record: append-only (new fields at the end; a shorter record leaves them at their defaults) */
 typedef struct {
@@ -29,9 +30,13 @@ typedef struct {
     uint8_t pl_every, pl_length, pl_max;           /* the player (EDIT pages), as Thirteen's */
     int8_t pl_lo, pl_hi;
     uint8_t pl_from, pl_win, pl_int;
+    /* from record version 2 (v1.1): several sounds, each with its own START and END (g_start, g_end above are
+     * version 1's, in 0.1 % of its one sound: read once into sound 0's, then unused) */
+    uint8_t sound;               /* the sound the grains read, 0..SMP_SOUNDS-1 (KNOB 4 on the WAVE page) */
+    uint32_t p_start[SND_MAX], p_end[SND_MAX];   /* START, END of each sound, in its samples (SMP_RATE) */
 } settings_t;
 
-#define SET_VER 1u
+#define SET_VER 2u
 #define SET_SLOT 33u             /* clear of Thirteen (34), Solinaesque (0..32) and Looching 2026 (35) on a shared unit */
 #define G_POS_MAX 1000           /* START, END: in 0.1 % of the sound */
 #define G_POS_STEP 5             /* 0.5 % a detent */
@@ -111,6 +116,9 @@ static void set_defaults(void)                   /* the whole sound, 100 ms grai
     set.pl_from = PL_FROM_BOUNDS;
     set.pl_win = 0;                              /* FOLLOW */
     set.pl_int = 1;                              /* ALL */
+    set.sound = 0;
+    for (uint32_t k = 0; k < SMP_SOUNDS && k < SND_MAX; k++)
+        set.p_end[k] = SMP_LEN[k];               /* each sound whole */
 }
 
 static uint8_t clamp_u8(uint8_t v, uint8_t max, uint8_t dflt) { return v > max ? dflt : v; }
@@ -154,6 +162,15 @@ static void set_clamp(void)                      /* never trust what was stored 
     set.pl_win = clamp_u8(set.pl_win, PL_WIN_N - 1u, 0);
     if (set.pl_int < 1 || set.pl_int > PL_INT_MAX)
         set.pl_int = 1;
+    if (set.sound >= SMP_SOUNDS)                 /* (the files in samples/ may have changed since) */
+        set.sound = 0;
+    for (uint32_t k = 0; k < SND_MAX; k++) {
+        uint32_t len = k < SMP_SOUNDS ? SMP_LEN[k] : 0u;
+        if (set.p_start[k] > len)
+            set.p_start[k] = 0;
+        if (set.p_end[k] > len)
+            set.p_end[k] = len;
+    }
 }
 
 static void data_load(void)                      /* defaults, then the record over them */
@@ -164,6 +181,10 @@ static void data_load(void)                      /* defaults, then the record ov
     n = store_load(SET_SLOT, APP_ID, &s, sizeof s);
     if (n >= 2) {
         memcpy(&set, &s, (uint32_t)n < sizeof set ? (uint32_t)n : sizeof set);
+        if (s.ver < 2u && s.g_start <= G_POS_MAX && s.g_end <= G_POS_MAX) {   /* v1.0: its START, END to sound 0 */
+            set.p_start[0] = (uint32_t)((uint64_t)SMP_LEN[0] * s.g_start / G_POS_MAX);
+            set.p_end[0] = (uint32_t)((uint64_t)SMP_LEN[0] * s.g_end / G_POS_MAX);
+        }
         set_clamp();
     }
 }
@@ -225,9 +246,21 @@ static void fmt_chz(char *b, uint32_t chz)       /* centi-Hz -> "261.6 Hz" */
     str_cpy(b + str_len(b), " Hz", 4);
 }
 
-static void fmt_pos(char *b, uint32_t permille)  /* a place in the sound: "12.4 s" */
+static uint32_t snd_cur(void) { return set.sound < SMP_SOUNDS ? set.sound : 0u; }   /* the sound chosen */
+
+static void fmt_pos(char *b, uint32_t smp, int fine)   /* a place in a sound, in samples: "12.4 s", fine "12.345 s" */
 {
-    uint32_t ms = (uint32_t)((uint64_t)SMP_N * 1000u * permille / G_POS_MAX / SMP_RATE);
-    fmt_dec(b, (int32_t)(ms / 100u), 1);
-    str_cpy(b + str_len(b), " s", 3);
+    uint32_t ms = (uint32_t)((uint64_t)smp * 1000u / SMP_RATE), n;
+    if (!fine) {
+        fmt_dec(b, (int32_t)(ms / 100u), 1);
+        str_cpy(b + str_len(b), " s", 3);
+        return;
+    }
+    fmt_int(b, (int32_t)(ms / 1000u));           /* (fmt_fix knows two decimals at most) */
+    n = str_len(b);
+    b[n] = '.';
+    b[n + 1] = (char)('0' + ms / 100u % 10u);
+    b[n + 2] = (char)('0' + ms / 10u % 10u);
+    b[n + 3] = (char)('0' + ms % 10u);
+    str_cpy(b + n + 4, " s", 3);
 }

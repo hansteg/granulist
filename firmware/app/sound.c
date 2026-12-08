@@ -70,7 +70,7 @@ static struct {
     volatile uint32_t pub_sheds;      /* sheddings since boot */
     volatile uint32_t pub_grains;     /* grains sounding (the last block) */
     volatile uint32_t pub_spawned;    /* grains begun since boot (the tests) */
-    volatile uint32_t pub_head;       /* the reading position in 0.1 % of the sound (the screen) */
+    volatile uint32_t pub_head;       /* the reading position, in the chosen sound's samples (the screen) */
     volatile uint32_t pub_blocks;     /* blocks rendered since boot (the tests) */
 } snd = {.gain_q8 = 256, .cap = NG};
 
@@ -236,26 +236,31 @@ static void snd_control(voice_t *v, uint32_t j, int32_t step)   /* once per bloc
     snd.pub_lvl[j] = (uint8_t)(v->env >> 16);
 }
 
-/* the window START..END in source samples (at least a grain's worth; START after END: the same, swapped) */
-static void snd_window(uint32_t *s, uint32_t *e)
+/* the window START..END of the chosen sound, in samples of SMP[] (at least a grain's worth; START after END: the
+ * same, swapped), and the sound's own bounds *lo..*hi: a grain never reads outside them. The main loop may change the
+ * sound and its START, END at any time (single aligned words): each is checked here, so a mix of old and new is safe */
+static void snd_window(uint32_t *s, uint32_t *e, uint32_t *lo, uint32_t *hi)
 {
-    uint32_t a = (uint32_t)((uint64_t)SMP_N * (set.g_start <= G_POS_MAX ? set.g_start : 0u) / G_POS_MAX);
-    uint32_t b = (uint32_t)((uint64_t)SMP_N * (set.g_end <= G_POS_MAX ? set.g_end : G_POS_MAX) / G_POS_MAX);
+    uint32_t k = snd_cur(), len = SMP_LEN[k];
+    uint32_t a = set.p_start[k] <= len ? set.p_start[k] : 0u;
+    uint32_t b = set.p_end[k] <= len ? set.p_end[k] : len;
+    *lo = SMP_OFF[k];
+    *hi = SMP_OFF[k] + len;
     if (a > b) {
         uint32_t t = a;
         a = b;
         b = t;
     }
-    if (b - a < 256u) {                          /* (a window narrower than 23 ms: 23 ms) */
-        b = a + 256u < SMP_N ? a + 256u : SMP_N;
+    if (b - a < 256u) {                          /* (a window narrower than 23 ms: 23 ms; every sound has 512) */
+        b = a + 256u < len ? a + 256u : len;
         a = b - 256u;
     }
-    *s = a;
-    *e = b;
+    *s = *lo + a;
+    *e = *lo + b;
 }
 
 /* a new grain: a sounding voice at random for its pitch and level, a place near the reading position */
-static __attribute__((noinline)) void snd_spawn(uint32_t len, uint32_t s, uint32_t e)
+static __attribute__((noinline)) void snd_spawn(uint32_t len, uint32_t s, uint32_t e, uint32_t lo, uint32_t hi)
 {
     uint32_t j, nv = 0, pick, gi, ratio, travel, pos;
     uint8_t cand[NV];
@@ -285,7 +290,7 @@ static __attribute__((noinline)) void snd_spawn(uint32_t len, uint32_t s, uint32
         inc = 1;
     /* source samples the grain passes: its window ends a little after len (wstep rounds down), hence len + len / 64 */
     travel = (uint32_t)(((uint64_t)(len + (len >> 6) + 4u) * (uint32_t)inc) >> POS_Q) + 2u;
-    if (travel + 2u >= SMP_N)
+    if (travel + 2u >= hi - lo)                  /* (a grain longer than its sound: skipped) */
         return;
     pos = snd.head >> POS_Q;
     if (set.g_jitter) {                          /* +- JITTER % of the window's half */
@@ -298,10 +303,10 @@ static __attribute__((noinline)) void snd_spawn(uint32_t len, uint32_t s, uint32
     }
     if (set.g_rev && snd_rand() % 100u < set.g_rev) {
         inc = -inc;
-        if (pos < travel)                        /* backwards: room behind it */
-            pos = travel;
-    } else if (pos + travel >= SMP_N - 2u)       /* forwards: room ahead (and for the interpolation's x1) */
-        pos = SMP_N - 2u - travel;
+        if (pos < lo + travel)                   /* backwards: room behind it, in its sound */
+            pos = lo + travel;
+    } else if (pos + travel >= hi - 2u)          /* forwards: room ahead (and for the interpolation's x1) */
+        pos = hi - 2u - travel;
     g = &snd.g[gi];
     g->pos = pos << POS_Q;
     g->inc = inc;
@@ -398,7 +403,7 @@ static inline int32_t soft(int32_t x)            /* the limiter: SOFT, interpola
 static void app_audio(int32_t *out, uint32_t n)
 {
     int32_t l[CTL], r[CTL];
-    uint32_t i, j, pkt, ms, s, e, len, iv, spawned = 0;
+    uint32_t i, j, pkt, ms, s, e, lo, hi, len, iv, spawned = 0;
     int32_t g0, g1, step;
     while (midi_in_take(&pkt, 0))                /* no MIDI in (docs/SPEC.md): drained so the ring never fills */
         ;
@@ -418,18 +423,18 @@ static void app_audio(int32_t *out, uint32_t n)
         snd.cap_t = 0;
     }
     /* the reading position: SCAN % of real time through START..END */
-    snd_window(&s, &e);
+    snd_window(&s, &e, &lo, &hi);
     snd.head += (uint32_t)G_SCAN_PCT[set.g_scan < G_SCAN_N ? set.g_scan : 0u] * n * C4_INC / 100u;
     if ((snd.head >> POS_Q) < s || (snd.head >> POS_Q) >= e)
         snd.head = (s + ((snd.head >> POS_Q) >= e ? ((snd.head >> POS_Q) - e) % (e - s) : 0u)) << POS_Q;
-    snd.pub_head = (uint32_t)((uint64_t)(snd.head >> POS_Q) * G_POS_MAX / SMP_N);
+    snd.pub_head = (snd.head >> POS_Q) - lo;     /* in the chosen sound's samples */
     /* new grains: one every SIZE / DENSITY */
     len = (uint32_t)G_SIZE_MS[set.g_size < G_SIZE_N ? set.g_size : 0u] * 441u / 10u;
     iv = len / (set.g_dens >= 1u && set.g_dens <= G_DENS_MAX ? set.g_dens : 1u);
     snd.acc += n;
     while (snd.acc >= iv && spawned < SPAWN_MAX) {
         snd.acc -= iv;
-        snd_spawn(len, s, e);
+        snd_spawn(len, s, e, lo, hi);
         spawned++;
     }
     if (snd.acc > iv)                            /* (more than SPAWN_MAX due: the rest is dropped) */
