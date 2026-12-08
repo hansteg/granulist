@@ -53,7 +53,7 @@ jobs:
           V="${TAG#v}"
           cd "build/release-$V"
           gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Granulist $V" \
-            --notes "Granulist $V for the M-VAVE FM-1. Install it with the web installer: https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/webapp/installer/ (Chrome or Edge), or python3 tools/fm1_install.py thirteen-$V.fwsc." \
+            --notes "Granulist $V for the M-VAVE FM-1. Install it with the web installer: https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/webapp/installer/ (Chrome or Edge), or python3 tools/fm1_install.py granulist-$V.fwsc." \
             ./*.fwsc ./*-app.bin SHA256SUMS LICENSE LICENSING.md
 
       - name: The installer site
