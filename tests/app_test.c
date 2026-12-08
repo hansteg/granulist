@@ -177,25 +177,23 @@ static void screen(void)
           set.sound == 0u && set.p_start[0] == 0u && set.p_end[0] == SMP_LEN[0] && set.p_start[IN] == 0u &&
           set.p_end[IN] == SMP_LEN[IN] && G_SIZE_MS[set.g_size] == 100u && set.g_dens == 4u &&
           G_SCAN_PCT[set.g_scan] == 5u);
-    set.sound = (uint8_t)IN;
-    host_turn(EN_K1, 50);
-    host_turn(EN_K2, -60);
-    host_turn(EN_K3, 99);
+    host_turn(EN_K1, 99);
+    host_turn(EN_K2, 99);
+    host_turn(EN_K3, 10);
     host_turn(EN_K4, -99);
     host_frame();
-    check("MAIN: KNOB 1..4: START 25 %, END 70 %, SIZE 1 s, DENSITY 1 (clamped)",
-          set.p_start[IN] == 50u * (SMP_LEN[IN] / 200u) && set.p_end[IN] == SMP_LEN[IN] - 60u * (SMP_LEN[IN] / 200u) &&
-          G_SIZE_MS[set.g_size] == 1000u && set.g_dens == 1u);
+    check("MAIN: KNOB 1..4: SIZE 1 s, DENSITY 48 (clamped), JITTER 30 %, SPREAD 0 (clamped)",
+          G_SIZE_MS[set.g_size] == 1000u && set.g_dens == G_DENS_MAX && G_DENS_MAX == 48 && set.g_jitter == 30u &&
+          set.g_spread == 0u);
     {
-        char a[16], b[16], c[16];
+        char a[16], b[16], c[16], d[16];
         uint32_t max;
         knob_text(a, 0, knob_val(0, &max));
-        knob_text(b, 2, knob_val(2, &max));
-        knob_text(c, 3, knob_val(3, &max));
-        check("MAIN: \"8.6 s\" (25 % of 34.5 s), \"1000 ms\", \"x 1\"", str_eq(a, "8.6 s") && str_eq(b, "1000 ms") &&
-                                                                         str_eq(c, "x 1"));
-        if (!str_eq(a, "8.6 s"))
-            printf("  (%s)\n", a);
+        knob_text(b, 1, knob_val(1, &max));
+        knob_text(c, 2, knob_val(2, &max));
+        knob_text(d, 3, knob_val(3, &max));
+        check("MAIN: \"1000 ms\", \"x 48\", \"30 %\", \"0 %\"", str_eq(a, "1000 ms") && str_eq(b, "x 48") &&
+                                                                     str_eq(c, "30 %") && str_eq(d, "0 %"));
     }
     host_turn(EN_ALGO, -99);
     host_frame();
@@ -203,13 +201,19 @@ static void screen(void)
     lint("layout lint: MAIN at its edges");
     press(B_ENV);
     check("ENV: the GRAIN page, its LED lit", ui.page == PG_GRAIN && host_led[panel.btn[B_ENV]]);
-    host_turn(EN_K1, 10);
+    host_turn(EN_K1, 6);
     host_turn(EN_K2, 99);
-    host_turn(EN_K3, 6);
-    host_turn(EN_K4, 99);
+    host_turn(EN_K3, 5);
+    host_turn(EN_K4, 2);
     host_frame();
-    check("GRAIN: JITTER 30 %, SPREAD 100 %, REVERSE 30 %, DETUNE 100 c",
-          set.g_jitter == 30u && set.g_spread == 100u && set.g_rev == 30u && set.g_detune == G_DETUNE_MAX);
+    check("GRAIN: REVERSE 30 %, DETUNE 100 c, KNOB 3 nothing, SHAPE PERC",
+          set.g_rev == 30u && set.g_detune == G_DETUNE_MAX && set.g_shape == 2u && set.g_jitter == 30u);
+    {
+        char a[16];
+        uint32_t max;
+        knob_text(a, 3, knob_val(3, &max));
+        check("GRAIN: SHAPE shows \"PERC\"", str_eq(a, "PERC"));
+    }
     lint("layout lint: the GRAIN page");
     host_png("build/shots/grain.png");
     press(B_ENV);
@@ -438,6 +442,86 @@ static void grains(void)
     app_audio_stop();
     render(CTL);
     check("app_audio_stop: silent at once, no grains", peak(0, CTL) == 0 && live() == 0u && held() == 0u);
+    quiet();
+}
+
+/* -------------------------------------------------------- shape, density --- */
+static void shapes(void)
+{
+    uint32_t sh, i, k;
+    quiet();
+    part(IN, 250, 350);
+    set.g_dens = 1;                              /* one grain at a time: its envelope alone */
+    set.g_size = 5;                              /* 100 ms */
+    set.g_jitter = 0;
+    set.g_spread = 0;
+    for (sh = 0; sh < WIN_SHAPES; sh++) {
+        uint32_t bad = 0, n = 0;
+        set.g_shape = (uint8_t)sh;
+        host_frame();
+        key(13);
+        render(SEC / 2u);
+        for (i = 0; i < 400u; i++) {
+            host_render(buf, CTL);
+            for (k = 0; k < NG; k++)
+                if (snd.g[k].on) {
+                    n++;
+                    bad += snd.g[k].win != WIN[sh];
+                }
+        }
+        key(13);
+        render(SEC / 2u);
+        check(sh == 0u ? "SHAPE SOFT: every new grain's window" : sh == 1u ? "SHAPE FLAT: every new grain's window"
+              : sh == 2u ? "SHAPE PERC: every new grain's window" : "SHAPE SWELL: every new grain's window",
+              n > 0u && bad == 0u);
+    }
+    check("the windows: 0 at both ends, full near the start (PERC), the middle (SOFT, FLAT), the end (SWELL)",
+          WIN[0][0] == 0 && WIN[0][HANN_N] == 0 && WIN[2][0] == 0 && WIN[2][HANN_N] == 0 && WIN[3][HANN_N] == 0 &&
+          WIN[0][HANN_N / 2u] == 32767 && WIN[1][HANN_N / 4u] == 32767 && WIN[2][HANN_N / 25u] > 32000 &&
+          WIN[3][HANN_N - HANN_N / 25u] > 32000 && WIN[2][HANN_N / 2u] < 10000);
+    {   /* PERC: a grain's loudest in its first tenth (the window, as it plays) */
+        int32_t first = 0, rest = 0;
+        set.g_shape = 2;
+        set.g_dens = 1;
+        set.g_size = 12;                         /* 1 s: one grain, alone for a while */
+        set.g_scan = 0;
+        host_frame();
+        key(13);
+        render(CTL * 4u);
+        for (i = 0; i < 1378u; i++) {
+            int32_t m;
+            host_render(buf, CTL);
+            m = peak(0, CTL);
+            for (k = 0; k < NG && !snd.g[k].on; k++)
+                ;
+            if (k == NG)
+                continue;
+            if (snd.g[k].tw < (HANN_N << 16) / 10u)
+                first = m > first ? m : first;
+            else if (snd.g[k].tw > (HANN_N << 16) / 2u)
+                rest = m > rest ? m : rest;
+        }
+        check("PERC: loudest at a grain's start, quiet in its second half", first > 2 * rest && first > 500);
+        key(13);
+    }
+    quiet();
+    /* DENSITY 48 with 1 s grains: up to 48 at once, no more than the cap */
+    part(IN, 0, 1000);
+    set.g_dens = G_DENS_MAX;
+    set.g_size = 12;
+    host_frame();
+    key(13);
+    render(SEC * 2u);
+    {
+        uint32_t most = 0;
+        for (i = 0; i < 1378u; i++) {
+            host_render(buf, CTL);
+            most = live() > most ? live() : most;
+        }
+        check("DENSITY 48, 1 s grains: 40..48 at once", most >= 40u && most <= NG && NG == 48u);
+        check("... below full scale", peak(0, CTL) < 32767);
+    }
+    key(13);
     quiet();
 }
 
@@ -939,6 +1023,7 @@ static void record(void)
     set.g_jitter = 44;
     set.g_rev = 15;
     set.g_detune = 20;
+    set.g_shape = 3;
     set.lfo_rate = 5;
     set.pl_int = 5;
     host_frame();
@@ -947,7 +1032,7 @@ static void record(void)
     set_defaults();
     data_load();
     check("power-on: the saved settings", set.sound == IN && set.p_start[IN] == 12345u && set.p_end[IN] == 45678u &&
-                                          set.p_end[0] == 999u && set.g_size == 7u &&
+                                          set.p_end[0] == 999u && set.g_shape == 3u && set.g_size == 7u &&
                                           set.g_dens == 9u && set.g_scan == 2u && set.g_jitter == 44u &&
                                           set.g_rev == 15u && set.g_detune == 20u && set.lfo_rate == 5u &&
                                           set.pl_int == 5u);
@@ -995,6 +1080,7 @@ int main(void)
     IN = sound_named("INSIDE");
     screen();
     grains();
+    shapes();
     wave_page();
     reverb();
     lfo_page();

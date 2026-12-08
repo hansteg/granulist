@@ -14,8 +14,8 @@
 
 enum { A_BAND, A_CIRCLE, A_PARAMS, A_MIX, A_STATUS, NAREAS };
 enum { PG_MAIN, PG_FX, PG_LFO, PG_GRAIN, PG_SEQ, PG_SEQ2, PG_WAVE, NPAGES };   /* what KNOB 1..4 set and the lower area shows:
-                                                 * MAIN (START, END, SIZE, DENSITY), FX (the reverb), LFO (the filter's),
-                                                 * GRAIN (on ENV: JITTER, SPREAD, REVERSE, DETUNE), SEQ and SEQ2 (the
+                                                 * MAIN (SIZE, DENSITY, JITTER, SPREAD), FX (the reverb), LFO (the filter's),
+                                                 * GRAIN (on ENV: REVERSE, DETUNE, -, SHAPE), SEQ and SEQ2 (the
                                                  * player, on EDIT), WAVE (on SEL: START, END, ZOOM,
                                                  * SOUND; the waveform in place of the circle and the values) */
 
@@ -56,7 +56,7 @@ static struct {
     uint32_t msg_gen;            /* counts the messages: one text in msg_buf can change (the status strip's signature) */
     char msg_buf[40];
     uint32_t bounds_until;
-    uint32_t head_shown;         /* the reading position the screen shows, in the chosen sound's samples */
+    uint32_t head_shown;         /* the reading position the WAVE page shows, in the chosen sound's samples */
     uint8_t zoom;                /* the WAVE page: 0..ZOOM_MAX, the view 2^zoom times narrower than the sound */
     uint8_t focus;               /* the marker the view centres on: 0 START, 1 END (the last turned) */
     uint32_t col_key;            /* what col[] was computed for (the sound, the view): it is computed again only then */
@@ -311,10 +311,10 @@ static void draw_params(void)                    /* x 120..240: fade, scan, filt
     cv_blit(120, TOP_Y);
 }
 
-static const char *const KNOB_NAME[NPAGES][4] = {{"START", "END", "SIZE", "DENSITY"},
+static const char *const KNOB_NAME[NPAGES][4] = {{"SIZE", "DENSITY", "JITTER", "SPREAD"},
                                                 {"REVERB", "DECAY", "TONE", "PRE"},
                                                 {"RATE", "LOW", "HIGH", "SHAPE"},
-                                                {"JITTER", "SPREAD", "REVERSE", "DETUNE"},
+                                                {"REVERSE", "DETUNE", "", "SHAPE"},
                                                 {"EVERY", "LENGTH", "MAX", "INTERVAL"},
                                                 {"LOW", "HIGH", "FROM", "KEYS AT"},
                                                 {"START", "END", "ZOOM", "SOUND"}};   /* "": a knob the page does not use */
@@ -361,24 +361,25 @@ static uint32_t knob_val(uint32_t k, uint32_t *max)   /* KNOB k's value on the p
         }
         return k == 0u ? (uint32_t)(set.pl_lo - STEP_LO) : k == 1u ? (uint32_t)(set.pl_hi - STEP_LO) : 0u;
     }
-    if (ui.page == PG_GRAIN) {
-        *max = k == 3u ? G_DETUNE_MAX : 100u;
-        return k == 0u ? set.g_jitter : k == 1u ? set.g_spread : k == 2u ? set.g_rev : set.g_detune;
-    }
-    if (k < 2u) {                                /* MAIN and WAVE: START, END, as 0.1 % of the sound (the bars) */
-        uint32_t c = snd_cur();
-        *max = G_POS_MAX;
-        return (uint32_t)((uint64_t)(k ? set.p_end[c] : set.p_start[c]) * G_POS_MAX / SMP_LEN[c]);
+    if (ui.page == PG_GRAIN) {                   /* REVERSE, DETUNE, (free), SHAPE */
+        *max = k == 0u ? 100u : k == 1u ? G_DETUNE_MAX : k == 3u ? WIN_SHAPES - 1u : 1u;
+        return k == 0u ? set.g_rev : k == 1u ? set.g_detune : k == 3u ? set.g_shape : 0u;
     }
     if (ui.page == PG_WAVE) {
+        if (k < 2u) {                            /* START, END, as 0.1 % of the sound (the bars) */
+            uint32_t c = snd_cur();
+            *max = G_POS_MAX;
+            return (uint32_t)((uint64_t)(k ? set.p_end[c] : set.p_start[c]) * G_POS_MAX / SMP_LEN[c]);
+        }
         *max = k == 2u ? ZOOM_MAX : SMP_SOUNDS > 1u ? SMP_SOUNDS - 1u : 1u;
         return k == 2u ? ui.zoom : snd_cur();
     }
-    *max = k == 2u ? G_SIZE_N - 1u : G_DENS_MAX;   /* MAIN */
-    return k == 2u ? set.g_size : set.g_dens;
+    *max = k == 0u ? G_SIZE_N - 1u : k == 1u ? G_DENS_MAX : 100u;   /* MAIN: SIZE, DENSITY, JITTER, SPREAD */
+    return k == 0u ? set.g_size : k == 1u ? set.g_dens : k == 2u ? set.g_jitter : set.g_spread;
 }
 
-static int is_shape(uint32_t k) { return ui.page == PG_LFO && k == 3u; }
+static int is_shape(uint32_t k) { return (ui.page == PG_LFO || ui.page == PG_GRAIN) && k == 3u; }
+static int32_t shapes_n(void) { return ui.page == PG_GRAIN ? (int32_t)WIN_SHAPES : (int32_t)NSHAPES; }
 
 static void fmt_ms(char *b, uint32_t ms)         /* "0.50 s", "1.5 s", "45 s" */
 {
@@ -438,12 +439,16 @@ static void knob_text(char *b, uint32_t k, uint32_t v)
         }
         return;
     }
-    if (ui.page == PG_GRAIN) {                   /* "10 %", "25 c" */
+    if (ui.page == PG_GRAIN) {                   /* "10 %", "25 c", "PERC" */
+        if (k == 3u) {
+            str_cpy(b, G_SHAPE_NAME[v < WIN_SHAPES ? v : 0u], 8);
+            return;
+        }
         fmt_int(b, (int32_t)v);
-        str_cpy(b + str_len(b), k == 3u ? " c" : " %", 3);
+        str_cpy(b + str_len(b), k == 1u ? " c" : " %", 3);
         return;
     }
-    if ((ui.page == PG_MAIN || ui.page == PG_WAVE) && k < 2u) {   /* "12.4 s"; zoomed in, "12.345 s" */
+    if (ui.page == PG_WAVE && k < 2u) {          /* "12.4 s"; zoomed in, "12.345 s" */
         uint32_t c = snd_cur();
         fmt_pos(b, k ? set.p_end[c] : set.p_start[c], ui.page == PG_WAVE && ui.zoom >= 3u);
         return;
@@ -459,13 +464,16 @@ static void knob_text(char *b, uint32_t k, uint32_t v)
         }
         return;
     }
-    if (ui.page == PG_MAIN) {                    /* "100 ms", "x 4" */
-        if (k == 2u) {
+    if (ui.page == PG_MAIN) {                    /* "100 ms", "x 4", "10 %" */
+        if (k == 0u) {
             fmt_int(b, G_SIZE_MS[v < G_SIZE_N ? v : 0u]);
             str_cpy(b + str_len(b), " ms", 4);
-        } else {
+        } else if (k == 1u) {
             str_cpy(b, "x ", 3);
             fmt_int(b + 2, (int32_t)v);
+        } else {
+            fmt_int(b, (int32_t)v);
+            str_cpy(b + str_len(b), " %", 3);
         }
         return;
     }
@@ -499,14 +507,12 @@ static void draw_mix(void)                       /* KNOB 1..4 of the page shown 
         cv_rect(bx, y + 4, bw, 8, C_SURF);
         if (ui.page == PG_SEQ2 && k == 2u)       /* FROM: its half of the bar */
             cv_rect(bx + bw * (int32_t)v / 2, y + 4, bw / 2, 8, C_ACC);
-        else if (is_shape(k))                    /* the shape: its third of the bar */
-            cv_rect(bx + bw * (int32_t)v / 3, y + 4, bw / 3, 8, C_ACC);
+        else if (is_shape(k))                    /* a shape: its share of the bar */
+            cv_rect(bx + bw * (int32_t)v / shapes_n(), y + 4, bw / shapes_n(), 8, C_ACC);
         else if (idle)
             cv_rect(bx, y + 4, 1 + (bw - 1) * (int32_t)v / (int32_t)max, 8, C_DIM);
-        else if (v || ((ui.page == PG_MAIN || ui.page == PG_WAVE) && k < 2u))
+        else if (v || (ui.page == PG_WAVE && k < 2u))
             cv_rect(bx, y + 4, 1 + (bw - 1) * (int32_t)v / (int32_t)max, 8, C_ACC);
-        if (ui.page == PG_MAIN && k == 0u)       /* the reading position, on START's bar */
-            cv_rect(bx + (int32_t)((uint64_t)(bw - 1) * ui.head_shown / SMP_LEN[snd_cur()]), y + 1, 2, 14, C_TEXT);
         knob_text(b, k, v);
         cv_text_r(234, y + 1, &AF_S, b, idle ? C_DIM : C_TEXT, C_BG);
     }
@@ -522,7 +528,7 @@ static void draw_status(void)
         cv_text_in(0, 2, 240, &AF_S,
                    ui.page == PG_FX    ? "KNOBS: REVERB   FX: BACK"
                    : ui.page == PG_LFO ? "KNOBS: FILTER LFO   LFO: BACK"
-                   : ui.page == PG_GRAIN ? "KNOBS: THE GRAINS   ENV: BACK"
+                   : ui.page == PG_GRAIN ? "REVERSE  DETUNE  SHAPE   ENV: BACK"
                    : ui.page == PG_WAVE ? "START  END  ZOOM  SOUND   SEL: BACK"
                    : ui.page == PG_SEQ ? (pl.on ? "PLAYER ON   EDIT: LOW, HIGH" : "PLAY: START   EDIT: LOW, HIGH")
                    : ui.page == PG_SEQ2 ? (pl.on ? "PLAYER ON   PLAY: STOP   EDIT: BACK" : "PLAY: START   EDIT: BACK")
@@ -570,7 +576,6 @@ static uint32_t sig_area(uint32_t a)
         break;
     case A_MIX:
         h = fnv(h, ui.page);
-        h = fnv(h, ui.page == PG_MAIN ? ui.head_shown * 112u / SMP_LEN[snd_cur()] : 0u);   /* (its pixel) */
         h = fnv(fnv(fnv(h, set.p_start[snd_cur()]), set.p_end[snd_cur()]), ui.zoom >= 3u);
         for (w = 0; w < 4u; w++) {
             uint32_t max;
@@ -663,15 +668,13 @@ static void ui_knobs(void)
                 set.pl_win = (uint8_t)clampi(set.pl_win + s, 0, (int32_t)PL_WIN_N - 1);
             if (k < 2u && set.pl_from == PL_FROM_BOUNDS)
                 bound_moved(k == 0u ? set.pl_lo : set.pl_hi, k == 0u ? "LOW" : "HIGH");
-        } else if (ui.page == PG_GRAIN) {
+        } else if (ui.page == PG_GRAIN) {       /* REVERSE, DETUNE, (KNOB 3 free), SHAPE */
             if (k == 0u)
-                set.g_jitter = (uint8_t)clampi(set.g_jitter + s * 2, 0, 100);
-            else if (k == 1u)
-                set.g_spread = (uint8_t)clampi(set.g_spread + s * 5, 0, 100);
-            else if (k == 2u)
                 set.g_rev = (uint8_t)clampi(set.g_rev + s * 5, 0, 100);
-            else
+            else if (k == 1u)
                 set.g_detune = (uint8_t)clampi(set.g_detune + s * 2, 0, G_DETUNE_MAX);
+            else if (k == 3u)
+                set.g_shape = (uint8_t)clampi(set.g_shape + s, 0, (int32_t)WIN_SHAPES - 1);
         } else if (ui.page == PG_LFO) {
             if (k == 0u)
                 set.lfo_rate = (uint8_t)clampi(set.lfo_rate + s, 0, RATE_MAXI);
@@ -681,14 +684,14 @@ static void ui_knobs(void)
                 set.lfo_hi = (uint8_t)clampi(set.lfo_hi + s, 0, FILT_OPEN);
             else
                 set.lfo_shape = (uint8_t)clampi(set.lfo_shape + s, 0, NSHAPES - 1);
-        } else if ((ui.page == PG_MAIN || ui.page == PG_WAVE) && k < 2u) {
-            /* START, END of the chosen sound: on MAIN 0.5 % of it a detent, on WAVE 1/120 of the view (two columns:
-             * finer as it zooms in, a few samples at 256x) */
+        } else if (ui.page == PG_WAVE && k < 2u) {
+            /* START, END of the chosen sound: 1/120 of the view a detent (two columns: finer as it zooms in, a few
+             * samples at 256x) */
             uint32_t c = snd_cur(), len = SMP_LEN[c], vs, span, st;
             uint32_t *p = k ? &set.p_end[c] : &set.p_start[c];
             int64_t v;
             wave_view(&vs, &span);
-            st = ui.page == PG_WAVE ? span / 120u : len / 200u;
+            st = span / 120u;
             v = (int64_t)*p + (int64_t)s * (st ? st : 1u);
             *p = v < 0 ? 0u : v > (int64_t)len ? len : (uint32_t)v;
             ui.focus = (uint8_t)k;
@@ -697,11 +700,15 @@ static void ui_knobs(void)
                 ui.zoom = (uint8_t)clampi(ui.zoom + s, 0, ZOOM_MAX);
             else
                 set.sound = (uint8_t)clampi((int32_t)snd_cur() + s, 0, (int32_t)SMP_SOUNDS - 1);
-        } else if (ui.page == PG_MAIN) {
-            if (k == 2u)
+        } else if (ui.page == PG_MAIN) {         /* SIZE, DENSITY, JITTER, SPREAD */
+            if (k == 0u)
                 set.g_size = (uint8_t)clampi(set.g_size + s, 0, (int32_t)G_SIZE_N - 1);
-            else
+            else if (k == 1u)
                 set.g_dens = (uint8_t)clampi(set.g_dens + s, 1, G_DENS_MAX);
+            else if (k == 2u)
+                set.g_jitter = (uint8_t)clampi(set.g_jitter + s * 2, 0, 100);
+            else
+                set.g_spread = (uint8_t)clampi(set.g_spread + s * 5, 0, 100);
         }
         else if (k == 0u)
             set.rv_level = (uint8_t)clampi(set.rv_level + s * 2, 0, 100);
@@ -875,7 +882,7 @@ static void ui_frame(void)
     ui_knobs();
     ui_master();
     pl_frame();
-    if ((ui.frames & 7u) == 0u)                  /* the reading position (START's bar, the WAVE page): 8 a second */
+    if ((ui.frames & 7u) == 0u)                  /* the reading position (the WAVE page): 8 times a second */
         ui.head_shown = snd.pub_head;
     ui_leds();
     ui_draw();

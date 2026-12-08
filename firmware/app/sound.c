@@ -22,7 +22,7 @@
 #define CMD_ALL_OFF 100
 #define CMD_SHED 101
 #define RQ_N 32u                 /* requests between two blocks: a glissando over every key fits */
-#define NG 24u                   /* grains at most */
+#define NG 48u                   /* grains at most (DENSITY 48) */
 #define NG_MIN 4u                /* shedding stops here */
 #define CAP_UP_BLOCKS 2756u      /* the cap rises again every 2 s */
 #define POS_Q 12u                /* grain positions: Q12 source samples */
@@ -43,7 +43,8 @@ typedef struct {
 typedef struct {
     uint32_t pos;                /* Q12 source samples */
     int32_t inc;                 /* Q12 a sample (negative: backwards) */
-    uint32_t tw, wstep;          /* the window's position and step, Q16 in HANN's entries */
+    uint32_t tw, wstep;          /* the window's position and step, Q16 in its entries (HANN_N of them) */
+    const int16_t *win;          /* its window (SHAPE when it began: a change waits for the next grain) */
     int32_t amp, gl, gr;         /* its level and its pan, Q15 */
     uint8_t on;
 } grain_t;
@@ -75,8 +76,11 @@ static struct {
 } snd = {.gain_q8 = 256, .cap = NG};
 
 /* a grain's level against DENSITY: 1 / sqrt(overlap), Q15 (more overlap, quieter grains, about the same loudness) */
-static const int16_t DENS_G[G_DENS_MAX + 1] = {0, 32767, 23170, 18918, 16384, 14654, 13377, 12385, 11585,
-                                               10922, 10362, 9880, 9459, 9088, 8757, 8460, 8192};
+static const int16_t DENS_G[G_DENS_MAX + 1] = {0, 32767, 23170, 18918, 16384, 14654, 13377, 12385, 11585, 10922, 10362, 9880,
+                                               9459, 9088, 8757, 8460, 8192, 7947, 7723, 7517, 7327, 7150, 6986, 6832,
+                                               6689, 6553, 6426, 6306, 6192, 6085, 5982, 5885, 5792, 5704, 5619, 5539,
+                                               5461, 5387, 5316, 5247, 5181, 5117, 5056, 4997, 4940, 4885, 4831, 4780,
+                                               4730};
 
 /* ------------------------------------------------------- main-loop side --- */
 static int snd_request(int32_t cmd)              /* a toggle (a step) or CMD_ALL_OFF; 0 = the ring is full */
@@ -312,6 +316,7 @@ static __attribute__((noinline)) void snd_spawn(uint32_t len, uint32_t s, uint32
     g->inc = inc;
     g->tw = 0;
     g->wstep = (HANN_N << 16) / len;
+    g->win = WIN[set.g_shape < WIN_SHAPES ? set.g_shape : 0u];
     g->amp = amp;
     pan = set.g_spread ? (int32_t)((snd_rand() >> 17) % 32768u) - 16384 : 0;   /* -16384..16383 */
     pan = pan * (int32_t)set.g_spread / 100;
@@ -328,6 +333,7 @@ static __attribute__((noinline)) void snd_grains(int32_t *l, int32_t *r, uint32_
         grain_t *g = &snd.g[k];
         uint32_t i, pos, tw;
         int32_t a, gl, gr;
+        const int16_t *win;
         if (!g->on)
             continue;
         pos = g->pos;
@@ -335,11 +341,12 @@ static __attribute__((noinline)) void snd_grains(int32_t *l, int32_t *r, uint32_
         a = g->amp;
         gl = g->gl;
         gr = g->gr;
+        win = g->win;
         for (i = 0; i < n; i++) {
             uint32_t q = pos >> POS_Q;
             int32_t x0 = MULAW[SMP[q] + 128], x1 = MULAW[SMP[q + 1u] + 128], s;
             s = x0 + (((x1 - x0) * (int32_t)(pos & ((1u << POS_Q) - 1u))) >> POS_Q);
-            s = (s * HANN[tw >> 16] >> 15) * a >> 15;
+            s = (s * win[tw >> 16] >> 15) * a >> 15;
             l[i] += s * gl >> 15;
             r[i] += s * gr >> 15;
             pos += (uint32_t)g->inc;

@@ -1,9 +1,9 @@
 # Granulist
 
 A granular drone machine in **13EDO** for the **M-VAVE FM-1** pocket synthesizer. Up to eight recorded sounds live in
-the firmware; up to 24 grains read the one you choose, each a short Hann-windowed slice, pitched by the keys you have latched.
+the firmware; up to 48 grains read the one you choose, each a short slice with a soft, flat or percussive envelope, pitched by the keys you have latched.
 Tap a key and its grains fade in and keep sounding; tap it again and they fade out. Choose the part of the sound
-(START, END), how long and how many the grains are, how fast the reading position moves through it (SCAN, from
+(START, END, on the waveform), how long and how many the grains are, how fast the reading position moves through it (SCAN, from
 frozen to twice real time), and how much they scatter in time, space, direction and pitch. With the low-pass and its
 LFO, the plate reverb and the random player from Thirteen.
 
@@ -28,14 +28,15 @@ leftmost and rightmost keys play the sound an octave lower and higher. OCT− / 
 | Control | What it does |
 | --- | --- |
 | **Keys** | Tap: the key latches (its grains fade in). Tap again: they fade out. A grain takes the pitch of one of the latched keys at random |
-| **KNOB 1, 2** | START and END: the part of the sound the grains read (in seconds; END before START reads the same part). A marker on START's bar shows the reading position |
-| **KNOB 3** | SIZE: each grain 10 ms … 1 s |
-| **KNOB 4** | DENSITY: grains overlapping, 1–16 (more, each quieter) |
+| **KNOB 1** | SIZE: each grain 10 ms … 1 s |
+| **KNOB 2** | DENSITY: grains overlapping, 1–48 (more, each quieter) |
+| **KNOB 3** | JITTER: grains start up to ± that much of half the part away from the reading position |
+| **KNOB 4** | SPREAD: the stereo scatter |
 | **ALGORITHM** | SCAN: how fast the reading position moves through START…END, FROZEN or 1–200 % of real time (it wraps at END) |
 | **SELECT** | Fade time, in and out: 0.10 s … 60 s |
 | **PRESETS** | Low-pass filter, 40 Hz … 20 kHz, or OPEN |
 | **SEL** | The WAVE page: the chosen sound's waveform over the whole screen, START..END lit, the reading position below it. KNOB 1 START and KNOB 2 END (a detent moves 1/120 of the view: finer as you zoom in), KNOB 3 ZOOM (1x … 256x, around the marker you turned last; zoomed in, the times show milliseconds), KNOB 4 SOUND (which file the grains read; each keeps its own START and END). SEL again: back |
-| **ENV** | The grain page: KNOB 1 JITTER (grains start up to ± that much of half the part away from the reading position), KNOB 2 SPREAD (stereo scatter), KNOB 3 REVERSE (the share played backwards), KNOB 4 DETUNE (each grain up to ± 100 cents off). ENV again: back |
+| **ENV** | The grain page: KNOB 1 REVERSE (the share played backwards), KNOB 2 DETUNE (each grain up to ± 100 cents off), KNOB 4 SHAPE (each grain's envelope: SOFT, FLAT, PERC with a sharp attack, SWELL with a sharp end). KNOB 3 is free. ENV again: back |
 | **FX** | The reverb page: REVERB level, DECAY, TONE, PRE-delay |
 | **LFO** | The filter LFO: RATE, LOW, HIGH, SHAPE |
 | **PLAY / EDIT** | The random player, as in Thirteen: PLAY starts and stops it; EDIT its two pages (EVERY, LENGTH, MAX, INTERVAL; LOW, HIGH, FROM, KEYS AT) |

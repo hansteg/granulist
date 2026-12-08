@@ -114,9 +114,19 @@ def main():
     out.append(arr("FILT_A[FILT_N][3]", "int32_t", fa, 4))
     out.append(arr("FILT_HZ[FILT_N]", "uint32_t", fh))
     out.append(arr("FADE_MS[FADE_N]", "uint32_t", [f"{v}u" for v in FADE_MS]))
-    out.append("#define HANN_N 256u")              # the grain window: HANN[0..256], 0 .. 32767 .. 0, Q15
-    out.append(arr("HANN[HANN_N + 1u]", "int16_t",
-                   [int(round(32767 * (0.5 - 0.5 * math.cos(2 * math.pi * i / 256)))) for i in range(257)], 16))
+    # the grain windows, WIN[shape][0..256], 0 .. 32767 .. 0, Q15: SOFT (Hann), FLAT (Tukey: a raised cosine over the
+    # first and last 15 %), PERC (a raised cosine up in 4 %, then (1 - u)^2 down), SWELL (PERC backwards)
+    def rc(x):                                      # a raised cosine 0..1 over x = 0..1
+        return 0.5 - 0.5 * math.cos(math.pi * x)
+    def flat(t):
+        return rc(t / 0.15) if t < 0.15 else rc((1 - t) / 0.15) if t > 0.85 else 1.0
+    def perc(t):
+        return rc(t / 0.04) if t < 0.04 else (1 - (t - 0.04) / 0.96) ** 2
+    shapes = [lambda t: rc(2 * t) if t < 0.5 else rc(2 * (1 - t)), flat, perc, lambda t: perc(1 - t)]
+    out.append("#define HANN_N 256u")              # entries a window (+1: the last, 0)
+    out.append(f"#define WIN_SHAPES {len(shapes)}u")
+    rows = ["{" + ", ".join(str(int(round(32767 * f(i / 256)))) for i in range(257)) + "}" for f in shapes]
+    out.append(arr("WIN[WIN_SHAPES][HANN_N + 1u]", "int16_t", rows, 1))
     out.append(arr("STEP_RATIO[STEP_N]", "uint32_t",   # a step's pitch against C4 (the sample as it is), Q16
                    [f"{int(round(2 ** (k / 13) * 65536))}u" for k in range(STEP_LO, STEP_HI + 1)], 9))
     out.append(f"#define RATE_N {len(RATE_CHZ)}u")

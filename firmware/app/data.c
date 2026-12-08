@@ -34,13 +34,15 @@ typedef struct {
      * version 1's, in 0.1 % of its one sound: read once into sound 0's, then unused) */
     uint8_t sound;               /* the sound the grains read, 0..SMP_SOUNDS-1 (KNOB 4 on the WAVE page) */
     uint32_t p_start[SND_MAX], p_end[SND_MAX];   /* START, END of each sound, in its samples (SMP_RATE) */
+    /* from record version 3 (v1.2) */
+    uint8_t g_shape;             /* the grain window: G_SHAPE_NAME (KNOB 4 on the GRAIN page) */
 } settings_t;
 
-#define SET_VER 2u
+#define SET_VER 3u
 #define SET_SLOT 33u             /* clear of Thirteen (34), Solinaesque (0..32) and Looching 2026 (35) on a shared unit */
 #define G_POS_MAX 1000           /* START, END: in 0.1 % of the sound */
 #define G_POS_STEP 5             /* 0.5 % a detent */
-#define G_DENS_MAX 16
+#define G_DENS_MAX 48            /* (NG in sound.c) */
 #define G_DETUNE_MAX 100
 #define FILT_OPEN 100
 #define OCT_MAX 2
@@ -57,6 +59,7 @@ static const uint16_t G_SCAN_PCT[] = {0, 1, 2, 3, 5, 7, 10, 15, 20, 30, 50, 75, 
 static settings_t set;
 
 static const char *const SHAPE_NAME[NSHAPES] = {"SINE", "TRIANGLE", "RANDOM"};
+static const char *const G_SHAPE_NAME[WIN_SHAPES] = {"SOFT", "FLAT", "PERC", "SWELL"};   /* tools/gen_tables.py WIN */
 
 /* the random player's steps, seconds */
 static const uint16_t PL_EVERY_S[] = {1, 2, 3, 5, 8, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 300};
@@ -117,6 +120,7 @@ static void set_defaults(void)                   /* the whole sound, 100 ms grai
     set.pl_win = 0;                              /* FOLLOW */
     set.pl_int = 1;                              /* ALL */
     set.sound = 0;
+    set.g_shape = 0;                             /* SOFT */
     for (uint32_t k = 0; k < SMP_SOUNDS && k < SND_MAX; k++)
         set.p_end[k] = SMP_LEN[k];               /* each sound whole */
 }
@@ -162,6 +166,7 @@ static void set_clamp(void)                      /* never trust what was stored 
     set.pl_win = clamp_u8(set.pl_win, PL_WIN_N - 1u, 0);
     if (set.pl_int < 1 || set.pl_int > PL_INT_MAX)
         set.pl_int = 1;
+    set.g_shape = clamp_u8(set.g_shape, WIN_SHAPES - 1u, 0);
     if (set.sound >= SMP_SOUNDS)                 /* (the files in samples/ may have changed since) */
         set.sound = 0;
     for (uint32_t k = 0; k < SND_MAX; k++) {
