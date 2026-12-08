@@ -1,0 +1,16 @@
+{
+  "name": "GRANULIST",
+  "title": "Granulist",
+  "description": "A granular drone machine in 13EDO around C4 = 261.63 Hz: one built-in sound read by up to 24 grains pitched by 27 latching keys, with start, end, size, density, scan, jitter, spread, reverse and detune, a low-pass with an LFO, a plate reverb and a random player.",
+  "kind": "synthesizer",
+  "version": "0.1",
+  "authors": "Hans Tammen",
+  "year": 2026,
+  "app_id": "0x6A7A0C13",
+  "features": {
+    "trs_midi": false,
+    "ci": true,
+    "graphify": true
+  },
+  "made": "2026-12-08"
+}

@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 Hans Tammen
+# A release from a version tag (git tag v0.1 && git push origin v0.1), or by hand (Actions > release > Run workflow,
+# version 0.1: the tag is made on the default branch): the release build (APP_VERSION "v0.1",
+# build/release-0.1/), the GitHub release with the package, the app, SHA256SUMS and the licences, then the installer
+# site (pages.yml, started here: a release made with the workflow's own token does not start other workflows).
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "the version, X.Y (the tag will be vX.Y)"
+        required: true
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache the JieLi toolchain and the SDK files
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.jieli
+            ~/fw-AC79_AIoT_SDK
+          key: fm1-tools-rel-v1-${{ hashFiles('.claude/skills/fm1-platform/scripts/setup_env.sh', 'tools/get_toolchain.sh') }}
+
+      - name: Set up
+        run: sh .claude/skills/fm1-platform/scripts/setup_env.sh
+
+      - name: Release build
+        run: ./build.sh --release "${TAG#v}"
+
+      - name: The GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V="${TAG#v}"
+          cd "build/release-$V"
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Granulist $V" \
+            --notes "Granulist $V for the M-VAVE FM-1. Install it with the web installer: https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/webapp/installer/ (Chrome or Edge), or python3 tools/fm1_install.py thirteen-$V.fwsc." \
+            ./*.fwsc ./*-app.bin SHA256SUMS LICENSE LICENSING.md
+
+      - name: The installer site
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run pages.yml -R "$GITHUB_REPOSITORY" --ref "${{ github.event.repository.default_branch }}"

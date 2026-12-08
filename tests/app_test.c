@@ -1,0 +1,827 @@
+/* SPDX-License-Identifier: GPL-3.0-only
+ * Copyright (C) 2026 M-Vave-OP1 contributors
+ * Copyright (C) 2026 Hans Tammen */
+/* Host test of Granulist (firmware/app/) on the host platform (tests/host_platform.h): the screen (drawn, lazy, the
+ * layout lint), the controls, the grains (pitch from the latched keys in 13EDO, START..END, SCAN, SIZE, DENSITY,
+ * JITTER, SPREAD, REVERSE, DETUNE; never a read outside the sound, at the extremes too: run it under ASan), silence
+ * when nothing is latched, shedding, the reverb, the LFO page, the player, the settings record. Screens in
+ * build/shots/. Prove each new check can fail (break the code once, watch it go red).
+ *   cc -O1 -Ibuild/gen -Ifirmware/src -Ifirmware/app -Itests -o build/host/app_test tests/app_test.c -lm
+ *   build/host/app_test */
+#include "host_platform.h"
+#include <math.h>
+
+static int failed;
+static void check(const char *what, int ok)
+{
+    printf("%-64s %s\n", what, ok ? "ok" : "FAIL");
+    failed += !ok;
+}
+
+static void frames(uint32_t n)
+{
+    while (n--)
+        host_frame();
+}
+
+static void press(uint32_t b)                    /* a tap: down one frame, up the next */
+{
+    host_press(b, 1);
+    host_frame();
+    host_press(b, 0);
+    host_frame();
+}
+
+static void key(uint32_t k)                      /* a key tapped */
+{
+    fm1_in.notes |= 1u << k;
+    host_frame();
+    fm1_in.notes &= ~(1u << k);
+    host_frame();
+}
+
+static void lint(const char *what)
+{
+    check(what, host_clipped == 0u);
+    if (host_clipped)
+        printf("  (%u, the last: %s)\n", host_clipped, host_clip_what);
+    host_clipped = 0;
+}
+
+#define SEC 44100u
+static int32_t buf[2 * (4 * SEC + CTL)];         /* up to 4 s, stereo (+ a block: render rounds up to whole blocks) */
+
+static void render(uint32_t n)                   /* n frames (a multiple of CTL), the main loop every ~16 ms */
+{
+    uint32_t i;
+    for (i = 0; i < n; i += 704u) {              /* 22 blocks = 16 ms */
+        uint32_t m = n - i < 704u ? n - i : 704u;
+        host_render(buf + 2u * i, m);
+        host_frame();
+    }
+}
+
+static int32_t peak(uint32_t from, uint32_t n)
+{
+    int32_t p = 0;
+    uint32_t i;
+    for (i = from; i < from + n; i++) {
+        int32_t a = buf[2u * i] < 0 ? -buf[2u * i] : buf[2u * i];
+        int32_t b = buf[2u * i + 1u] < 0 ? -buf[2u * i + 1u] : buf[2u * i + 1u];
+        p = a > p ? a : p;
+        p = b > p ? b : p;
+    }
+    return p;
+}
+
+static int32_t max_jump(uint32_t n)              /* the largest step between neighbouring samples (a click) */
+{
+    int32_t m = 0;
+    uint32_t i;
+    for (i = 1; i < n; i++) {
+        int32_t d = buf[2u * i] - buf[2u * i - 2u];
+        d = d < 0 ? -d : d;
+        m = d > m ? d : m;
+    }
+    return m;
+}
+
+static double freq_of(uint32_t from, uint32_t n)   /* rising zero crossings, interpolated, left channel */
+{
+    double first = -1, last = -1;
+    uint32_t i, c = 0;
+    for (i = from + 1u; i < from + n; i++) {
+        int32_t a = buf[2u * (i - 1u)], b = buf[2u * i];
+        if (a < 0 && b >= 0) {
+            double t = (double)(i - 1u) + (double)(-a) / (double)(b - a);
+            if (first < 0)
+                first = t;
+            else
+                c++;
+            last = t;
+        }
+    }
+    return c ? (double)c * SEC / (last - first) : 0;
+}
+
+static double hf(uint32_t from, uint32_t n)      /* high-frequency energy: the mean of the first difference */
+{
+    double s = 0;
+    uint32_t i;
+    for (i = from + 1u; i < from + n; i++)
+        s += fabs((double)(buf[2u * i] - buf[2u * i - 2u]));
+    return s / n;
+}
+
+static uint32_t held(void) { return voices_held(); }
+
+static void quiet(void)                          /* every voice gone, the settings as at power-on */
+{
+    app_audio_stop();
+    render(CTL);
+    set_defaults();
+    set.fade = 0;                                /* 0.1 s: the tests do not wait */
+    set.rv_level = 0;                            /* dry: the pitch and silence checks (the reverb has its own) */
+    host_frame();
+    render(CTL * 4u);
+}
+
+
+static uint32_t live(void)                       /* grains sounding now */
+{
+    uint32_t k, n = 0;
+    for (k = 0; k < NG; k++)
+        n += snd.g[k].on;
+    return n;
+}
+
+static int fresh(uint32_t k)                    /* a grain begun in the block just rendered */
+{
+    return snd.g[k].on && snd.g[k].tw <= (uint32_t)CTL * snd.g[k].wstep;
+}
+
+/* ---------------------------------------------------------------- screen --- */
+static void screen(void)
+{
+    host_boot();
+    host_frame();
+    check("boot: the power-on note (name and version)", msg_on());
+    lint("boot: layout lint");
+    host_png("build/shots/main.png");
+    host_frame();
+    check("lazy: nothing changed, nothing sent to the panel", host_blits == 0u);
+    frames(200);
+    check("the power-on note ends", !msg_on());
+    check("the defaults: the whole sound, 100 ms grains x 4, SCAN 5 %", set.g_start == 0u && set.g_end == G_POS_MAX &&
+          G_SIZE_MS[set.g_size] == 100u && set.g_dens == 4u && G_SCAN_PCT[set.g_scan] == 5u);
+    host_turn(EN_K1, 50);
+    host_turn(EN_K2, -60);
+    host_turn(EN_K3, 99);
+    host_turn(EN_K4, -99);
+    host_frame();
+    check("MAIN: KNOB 1..4: START 25 %, END 70 %, SIZE 1 s, DENSITY 1 (clamped)",
+          set.g_start == 250u && set.g_end == 700u && G_SIZE_MS[set.g_size] == 1000u && set.g_dens == 1u);
+    {
+        char a[16], b[16], c[16];
+        uint32_t max;
+        knob_text(a, 0, knob_val(0, &max));
+        knob_text(b, 2, knob_val(2, &max));
+        knob_text(c, 3, knob_val(3, &max));
+        check("MAIN: \"8.6 s\" (25 % of 34.5 s), \"1000 ms\", \"x 1\"", str_eq(a, "8.6 s") && str_eq(b, "1000 ms") &&
+                                                                         str_eq(c, "x 1"));
+        if (!str_eq(a, "8.6 s"))
+            printf("  (%s)\n", a);
+    }
+    host_turn(EN_ALGO, -99);
+    host_frame();
+    check("ALGO: SCAN down to FROZEN", G_SCAN_PCT[set.g_scan] == 0u);
+    lint("layout lint: MAIN at its edges");
+    press(B_ENV);
+    check("ENV: the GRAIN page, its LED lit", ui.page == PG_GRAIN && host_led[panel.btn[B_ENV]]);
+    host_turn(EN_K1, 10);
+    host_turn(EN_K2, 99);
+    host_turn(EN_K3, 6);
+    host_turn(EN_K4, 99);
+    host_frame();
+    check("GRAIN: JITTER 30 %, SPREAD 100 %, REVERSE 30 %, DETUNE 100 c",
+          set.g_jitter == 30u && set.g_spread == 100u && set.g_rev == 30u && set.g_detune == G_DETUNE_MAX);
+    lint("layout lint: the GRAIN page");
+    host_png("build/shots/grain.png");
+    press(B_ENV);
+    check("ENV again: MAIN", ui.page == PG_MAIN && !host_led[panel.btn[B_ENV]]);
+    set_defaults();
+    host_frame();
+    key(13);
+    render(SEC / 2u);
+    host_frame();
+    lint("layout lint: playing");
+    host_png("build/shots/playing.png");
+    key(13);
+}
+
+/* ---------------------------------------------------------------- grains --- */
+static void grains(void)
+{
+    uint32_t i, k, s, e;
+    quiet();
+    render(SEC / 2u);
+    check("nothing latched: exact silence, no grains", peak(0, SEC / 2u) == 0 && live() == 0u);
+    set.g_start = 250;                           /* the louder passage */
+    set.g_end = 350;
+    host_frame();
+    key(13);
+    render(SEC);
+    check("C4 latched: grains sound", peak(SEC / 2u, SEC / 2u) > 1000 && snd.pub_spawned > 0u);
+    {   /* DENSITY 4: about 4 grains at once */
+        uint32_t sum = 0;
+        for (i = 0; i < 400u; i++) {
+            host_render(buf, CTL);
+            sum += live();
+        }
+        check("DENSITY 4: about 4 grains at once", sum > 400u * 3u && sum < 400u * 5u);
+    }
+    for (k = 0; k < NG; k++)                     /* C4: every grain at a quarter of a source sample a sample */
+        if (snd.g[k].on && snd.g[k].inc != C4_INC)
+            break;
+    check("C4: grains read the sound as recorded (a quarter source sample a sample)", k == NG);
+    key(13);
+    key(26);                                     /* C5 */
+    render(SEC);
+    for (k = 0; k < NG; k++)
+        if (snd.g[k].on && snd.g[k].inc != 2 * C4_INC)
+            break;
+    check("C5: an octave up, twice the rate", k == NG && live() > 0u);
+    key(26);
+    key(14);                                     /* one 13EDO step above C4 */
+    render(SEC);
+    for (k = 0; k < NG; k++)
+        if (snd.g[k].on && abs(snd.g[k].inc - (int32_t)lround(C4_INC * pow(2.0, 1.0 / 13))) > 1)
+            break;
+    check("one step up: 2^(1/13) the rate (92.3 cents)", k == NG && live() > 0u);
+    key(14);
+    render(SEC * 2u);
+    check("released (0.1 s fade, 1 s of grains): exact silence", peak(SEC, SEC) == 0 && live() == 0u);
+
+    /* two keys: the grains take both pitches */
+    key(13);
+    key(26);
+    {
+        uint32_t c4 = 0, c5 = 0, other = 0;
+        for (i = 0; i < 1500u; i++) {
+            host_render(buf, CTL);
+            for (k = 0; k < NG; k++)
+                if (fresh(k)) {   /* just begun */
+                    c4 += snd.g[k].inc == C4_INC;
+                    c5 += snd.g[k].inc == 2 * C4_INC;
+                    other += snd.g[k].inc != C4_INC && snd.g[k].inc != 2 * C4_INC;
+                }
+        }
+        check("C4 and C5 latched: grains at both pitches, no other", c4 > 10u && c5 > 10u && other == 0u);
+    }
+    key(13);
+    key(26);
+    render(SEC * 2u);
+
+    /* SCAN: frozen, then 100 % of real time */
+    set.g_start = 0;
+    set.g_end = G_POS_MAX;
+    set.g_scan = 0;
+    host_frame();
+    {
+        uint32_t h0 = snd.head;
+        render(SEC / 2u);
+        check("SCAN FROZEN: the reading position stays", snd.head == h0);
+        set.g_scan = 12;                         /* 100 % */
+        host_frame();
+        h0 = snd.head;
+        for (i = 0; i < 1378u; i++)
+            host_render(buf, CTL);
+        check("SCAN 100 %: a second of the sound a second", abs((int32_t)((snd.head - h0) >> POS_Q) - (int32_t)SMP_RATE) < 30);
+    }
+    /* START..END: grains begin inside (JITTER 0); SCAN wraps at END */
+    set.g_start = 400;
+    set.g_end = 450;
+    set.g_jitter = 0;
+    set.g_scan = 14;                             /* 200 % */
+    host_frame();
+    key(13);
+    snd_window(&s, &e);
+    {
+        uint32_t bad = 0, n = 0;
+        for (i = 0; i < 6000u; i++) {
+            host_render(buf, CTL);
+            for (k = 0; k < NG; k++)
+                if (fresh(k)) {
+                    uint32_t p = snd.g[k].pos >> POS_Q;    /* a block read since: a few samples on */
+                    bad += p + 40u < s || p >= e + 40u;
+                    n++;
+                }
+            bad += (snd.head >> POS_Q) < s || (snd.head >> POS_Q) >= e;
+        }
+        check("START 40 %, END 45 %: every grain begins inside, the reading position wraps inside", bad == 0u && n > 50u);
+    }
+    /* REVERSE 50 %: about half backwards */
+    set.g_rev = 50;
+    host_frame();
+    {
+        uint32_t back = 0, n = 0;
+        for (i = 0; i < 6000u; i++) {
+            host_render(buf, CTL);
+            for (k = 0; k < NG; k++)
+                if (fresh(k)) {
+                    back += snd.g[k].inc < 0;
+                    n++;
+                }
+        }
+        check("REVERSE 50 %: about half the grains backwards", n > 100u && back > n * 35u / 100u && back < n * 65u / 100u);
+    }
+    set.g_rev = 0;
+    /* SPREAD 0: every grain in the middle; 100: scattered */
+    set.g_spread = 0;
+    host_frame();
+    render(SEC / 2u);
+    for (k = 0; k < NG; k++)
+        if (snd.g[k].on && snd.g[k].gl != snd.g[k].gr)
+            break;
+    check("SPREAD 0: every grain in the middle", k == NG);
+    set.g_spread = 100;
+    host_frame();
+    {
+        uint32_t diff = 0;
+        render(SEC);
+        for (i = SEC / 2u; i < SEC; i++)
+            diff += buf[2u * i] != buf[2u * i + 1u];
+        check("SPREAD 100: left and right differ", diff > SEC / 4u);
+    }
+    /* DETUNE 100 c: rates scattered within +-100 cents of C4 */
+    set.g_detune = 100;
+    host_frame();
+    {
+        int32_t lo = 1 << 30, hi = 0;
+        for (i = 0; i < 6000u; i++) {
+            host_render(buf, CTL);
+            for (k = 0; k < NG; k++)
+                if (fresh(k)) {
+                    lo = snd.g[k].inc < lo ? snd.g[k].inc : lo;
+                    hi = snd.g[k].inc > hi ? snd.g[k].inc : hi;
+                }
+        }
+        check("DETUNE 100 c: rates between -100 and +100 cents, spread out",
+              lo >= (int32_t)(C4_INC * 0.94) && hi <= (int32_t)(C4_INC * 1.065) && hi - lo > C4_INC / 20);
+    }
+    key(13);
+    quiet();
+
+    /* the extremes, for ASan: the longest grains, the highest pitch, backwards and forwards, at both ends */
+    {
+        static const uint16_t W[3][2] = {{0, 5}, {995, 1000}, {0, 1000}};
+        uint32_t w;
+        set.g_size = (uint8_t)(G_SIZE_N - 1u);
+        set.g_dens = G_DENS_MAX;
+        set.g_rev = 50;
+        set.g_jitter = 100;
+        set.g_detune = 100;
+        set.g_scan = (uint8_t)(G_SCAN_N - 1u);
+        press(B_OCTUP);
+        press(B_OCTUP);
+        key(26);                                 /* +39: 8 x the rate */
+        key(0);                                  /* +13 */
+        press(B_OCTDN);
+        press(B_OCTDN);
+        press(B_OCTDN);
+        press(B_OCTDN);
+        key(0);                                  /* -39: an eighth */
+        press(B_OCTUP);
+        press(B_OCTUP);
+        for (w = 0; w < 3u; w++) {
+            set.g_start = W[w][0];
+            set.g_end = W[w][1];
+            host_frame();
+            render(SEC * 2u);
+        }
+        check("the extremes (1 s grains, 8 x and 1/8, backwards, at both ends): grains, no stray reads (ASan)",
+              snd.pub_spawned > 0u && peak(0, SEC * 2u) < 32767);
+        check("... 16 overlapping, 3 keys: below full scale", peak(0, SEC * 2u) < 32767);
+        press(B_HOME);
+        render(SEC * 2u);
+    }
+    /* shedding: fewer grains, and back after a while */
+    quiet();
+    set.g_dens = G_DENS_MAX;
+    host_frame();
+    key(13);
+    render(SEC / 2u);
+    {
+        uint32_t cap = snd.cap, sheds = snd.pub_sheds;
+        audio_cpu_q8 = 230;
+        frames(1);
+        render(CTL * 2u);
+        check("CPU 90 %: fewer grains (the cap down by 4)", snd.cap == cap - 4u && snd.pub_sheds == sheds + 1u &&
+                                                           live() <= cap - 4u && msg_on());
+        audio_cpu_q8 = 0;
+        for (i = 0; i < 3000u; i++)
+            host_render(buf, CTL);
+        check("... and a grain more every 2 s after", snd.cap == cap - 3u);
+    }
+    key(13);
+    app_audio_stop();
+    render(CTL);
+    check("app_audio_stop: silent at once, no grains", peak(0, CTL) == 0 && live() == 0u && held() == 0u);
+    quiet();
+}
+
+/* ---------------------------------------------------------------- reverb --- */
+static void reverb(void)
+{
+    int32_t tail;
+    quiet();
+    press(B_FX);
+    check("FX: the reverb page (its LED lit)", ui.page == PG_FX && host_led[panel.btn[B_FX]]);
+    host_turn(EN_K1, 20);
+    host_frame();
+    check("FX page: KNOB 1: level 40", set.rv_level == 40u);
+    lint("layout lint: the reverb page");
+    press(B_FX);
+    set.g_start = 250;
+    set.g_end = 350;
+    set.g_size = 3;                              /* 50 ms grains: gone soon after the key */
+    host_frame();
+    key(13);
+    render(SEC);
+    key(13);
+    render(SEC);
+    tail = peak(SEC / 2u, SEC / 2u);
+    check("reverb: a tail after the grains have gone", tail > 100 && live() == 0u);
+    set.rv_level = 0;
+    host_frame();
+    render(SEC);
+    check("reverb level 0: exact silence", peak(0, SEC) == 0);
+    quiet();
+}
+
+/* ------------------------------------------------------------- LFO page --- */
+static void lfo_page(void)
+{
+    quiet();
+    press(B_LFO);
+    check("LFO: the LFO page", ui.page == PG_LFO && host_led[panel.btn[B_LFO]]);
+    host_turn(EN_K1, 26);
+    host_turn(EN_K2, -10);
+    host_turn(EN_K3, 99);
+    host_turn(EN_K4, 2);
+    host_frame();
+    check("LFO page: KNOB 1..4: rate 1.00 Hz, low 20, high 100, RANDOM",
+          set.lfo_rate == 26u && RATE_CHZ[26] == 100u && set.lfo_lo == 20u && set.lfo_hi == 100u &&
+          set.lfo_shape == LFO_RANDOM);
+    check("LFO page: the grains and the reverb untouched", set.g_size == 5u && set.rv_level == 0u);
+    host_frame();
+    lint("layout lint: the LFO page");
+    host_png("build/shots/lfo.png");
+    host_turn(EN_K1, -99);
+    host_frame();
+    check("LFO page: RATE down to OFF", set.lfo_rate == 0u);
+    press(B_FX);
+    check("FX from the LFO page: the reverb page", ui.page == PG_FX);
+    press(B_LFO);
+    press(B_LFO);
+    check("LFO twice: back to the waves", ui.page == PG_MAIN);
+    set.lfo_rate = 5;
+    host_frame();
+    check("the LFO on: FILTER shows LFO, the LFO LED lit", host_led[panel.btn[B_LFO]]);
+    set.lfo_rate = 0;
+    host_frame();
+}
+
+/* ------------------------------------------------------- the random player --- */
+static int latched_id(int32_t id)
+{
+    uint32_t j;
+    for (j = 0; j < NV; j++)
+        if (snd.pub_state[j] == 2u && snd.pub_id[j] == id)
+            return 1;
+    return 0;
+}
+
+static int lit(uint32_t k) { return host_led[14u + k] != 0; }
+
+static void player(void)
+{
+    uint32_t i, most = 0, seen = 0, outside = 0, mine_ok = 1;
+    uint64_t ids = 0;
+    quiet();
+    press(B_EDIT);
+    check("EDIT: the player page, its LED lit", ui.page == PG_SEQ && host_led[panel.btn[B_EDIT]]);
+    check("... the defaults: every 15 s, 30 s long, 4 notes, steps -6..+6",
+          PL_EVERY_S[set.pl_every] == 15u && PL_LENGTH_S[set.pl_length] == 30u && set.pl_max == 4u && set.pl_lo == -6 &&
+          set.pl_hi == 6);
+    host_turn(EN_K1, -99);
+    host_turn(EN_K2, -99);
+    host_turn(EN_K3, -1);
+    host_turn(EN_K4, 4);                         /* INTERVAL: 5 steps */
+    host_frame();
+    check("player page 1: KNOB 1..4: every 1 s, 2 s long, 3 notes, INTERVAL 5 steps",
+          PL_EVERY_S[set.pl_every] == 1u && PL_LENGTH_S[set.pl_length] == 2u && set.pl_max == 3u && set.pl_int == 5u &&
+          set.pl_lo == -6 && set.pl_hi == 6);
+    {
+        char a[16], b[16];
+        uint32_t max;
+        knob_text(a, 3, knob_val(3, &max));
+        set.pl_int = 1;
+        knob_text(b, 3, knob_val(3, &max));
+        check("INTERVAL: \"5 st  462 c\", \"ALL\"", str_eq(a, "5 st  462 c") && str_eq(b, "ALL"));
+        set.pl_int = 5;
+    }
+    lint("layout lint: player page 1, INTERVAL");
+    host_png("build/shots/player1.png");
+    set.pl_int = 1;
+    host_frame();
+    press(B_EDIT);
+    check("EDIT again: player page 2 (LOW, HIGH), EDIT still lit", ui.page == PG_SEQ2 && host_led[panel.btn[B_EDIT]]);
+    check("page 2 opens: LOW's and HIGH's keys flash (-6, +6: keys 7, 19)", lit(7) && lit(19) && !lit(13));
+    frames(25);                                  /* 0.4 s */
+    check("... once (dark 0.4 s later)", !lit(7) && !lit(19));
+    host_turn(EN_K1, 4);
+    host_turn(EN_K2, -4);
+    host_frame();
+    check("player page 2: LOW -2, HIGH +2, FROM LOW-HIGH", set.pl_lo == -2 && set.pl_hi == 2 && set.pl_max == 3u &&
+                                                           set.pl_from == PL_FROM_BOUNDS);
+    check("... both their keys (11, 15) flash", lit(11) && lit(15) && !lit(7));
+    frames(25);
+    check("... once", !lit(11) && !lit(15));
+    {   /* a bound off the keys: the status strip says which OCT shows it */
+        int8_t lo = set.pl_lo;
+        host_turn(EN_K1, -24);                   /* -26: below the keys at OCT 0 (key -13) */
+        host_frame();
+        check("LOW -26 (off the keys): \"LOW: ON THE KEYS AT OCT -1\"", set.pl_lo == -26 && msg_on() &&
+                                                                       str_eq(ui.msg, "LOW: ON THE KEYS AT OCT -1"));
+        lint("layout lint: the OCT hint");
+        host_turn(EN_K1, -13);
+        host_frame();
+        check("LOW -39: \"... OCT -2\"", str_eq(ui.msg, "LOW: ON THE KEYS AT OCT -2"));
+        host_turn(EN_K1, 39 + lo);
+        host_frame();
+    }
+    host_turn(EN_K3, 1);
+    host_frame();
+    check("KNOB 3: FROM THE KEYS (LOW and HIGH kept, greyed)", set.pl_from == PL_FROM_KEYS && set.pl_lo == -2 &&
+                                                               set.pl_hi == 2);
+    lint("layout lint: FROM THE KEYS");
+    host_turn(EN_K1, 3);
+    host_frame();
+    check("FROM THE KEYS: turning LOW moves it, but no keys flash", set.pl_lo == 1 && !lit(14) && !lit(15));
+    host_turn(EN_K4, 4);
+    host_frame();
+    {
+        char w[16];
+        uint32_t max;
+        knob_text(w, 3, knob_val(3, &max));
+        check("KNOB 4: KEYS AT OCT +1", set.pl_win == 4u && str_eq(w, "OCT +1"));
+    }
+    host_png("build/shots/player2_keys.png");
+    host_turn(EN_K4, -9);
+    host_frame();
+    check("KNOB 4 down: FOLLOW", set.pl_win == 0u);
+    host_turn(EN_K1, -3);
+    host_turn(EN_K3, -1);
+    host_frame();
+    {
+        char a[24], b[24];
+        uint32_t max;
+        knob_text(a, 0, knob_val(0, &max));
+        knob_text(b, 1, knob_val(1, &max));
+        check("player page 2: \"-2  235.2 Hz\", \"+2  291.1 Hz\"", str_eq(a, "-2  235.2 Hz") && str_eq(b, "+2  291.1 Hz"));
+        if (!str_eq(a, "-2  235.2 Hz") || !str_eq(b, "+2  291.1 Hz"))
+            printf("  (%s, %s)\n", a, b);
+    }
+    lint("layout lint: player page 2");
+    host_png("build/shots/player2.png");
+    {   /* the whole range: -39 (32.7 Hz) .. +39 (2093 Hz), independent of OCT */
+        int8_t lo = set.pl_lo, hi = set.pl_hi;
+        host_turn(EN_K1, -99);
+        host_turn(EN_K2, 99);
+        host_frame();
+        check("LOW and HIGH over the whole range: -39 .. +39", set.pl_lo == STEP_LO && set.pl_hi == STEP_HI);
+        lint("layout lint: player page 2 at its widest");
+        set.pl_lo = lo;
+        set.pl_hi = hi;
+        host_frame();
+    }
+    press(B_EDIT);
+    check("EDIT a third time: the waves", ui.page == PG_MAIN);
+    press(B_EDIT);
+    {
+        char a[16], b[16], c[16];
+        fmt_secs(a, 45);
+        fmt_secs(b, 120);
+        fmt_secs(c, 450);
+        check("texts: \"45 s\", \"2 min\", \"7.5 min\"", str_eq(a, "45 s") && str_eq(b, "2 min") && str_eq(c, "7.5 min"));
+    }
+    host_turn(EN_K2, 99);
+    host_turn(EN_K1, 99);
+    host_frame();
+    lint("layout lint: player page 1 at its widest");
+    host_turn(EN_K1, -99);
+    host_turn(EN_K2, -99);
+    host_frame();
+
+    key(13);                                     /* your drone, C4 (step 0, inside the player's range) */
+    render(CTL * 8u);
+    press(B_OCTUP);                              /* OCT moves the keys, not the player's steps */
+    press(B_PLAY);
+    check("PLAY: the player runs, its LED lit", pl.on && host_led[panel.btn[B_PLAY]]);
+    lint("layout lint: the player page, running");
+    host_png("build/shots/player.png");
+    for (i = 0; i < 20u * 63u; i++) {            /* 20 s of 16 ms frames, the audio between them */
+        uint32_t k;
+        host_frame();
+        host_render(buf, 704u);
+        most = pl.n > most ? pl.n : most;
+        for (k = 0; k < pl.n; k++) {
+            ids |= 1ull << (pl.id[k] + 40);
+            outside += pl.id[k] < -2 || pl.id[k] > 2;
+        }
+        mine_ok &= latched_id(0);
+        seen += pl.n > 0u;
+    }
+    check("the player: notes come and go (more than 3 steps used in 20 s)", __builtin_popcountll(ids) > 3);
+    check("the player: MAX 3 notes at once at most", most <= 3u && most >= 2u);
+    check("the player: only LOW..HIGH (steps -2..+2), OCT +1 notwithstanding", outside == 0u);
+    press(B_OCTDN);
+    check("the player: your drone untouched, never picked", mine_ok && !(ids & (1ull << 40)));
+    {   /* FROM THE KEYS: the 27 keys at OCT +1 (steps 0..26), your C4 excepted */
+        uint64_t ids2 = 0;
+        uint32_t out2 = 0;
+        set.pl_from = PL_FROM_KEYS;
+        set.pl_max = 8;
+        press(B_OCTUP);
+        pl_stop();                               /* its LOW..HIGH notes gone: a clean start */
+        render(SEC / 2u);
+        pl_start();
+        for (i = 0; i < 20u * 63u; i++) {
+            uint32_t k;
+            host_frame();
+            host_render(buf, 704u);
+            for (k = 0; k < pl.n; k++) {
+                if (pl.id[k] < 0 || pl.id[k] > 26)
+                    out2++;
+                else
+                    ids2 |= 1ull << pl.id[k];
+            }
+        }
+        check("FROM THE KEYS at OCT +1: only steps 0..26, wider than LOW..HIGH", out2 == 0u &&
+                                                                               __builtin_popcountll(ids2) > 6);
+        press(B_OCTDN);
+        set.pl_win = 1;                          /* KEYS AT OCT -2: steps -39..-13, whatever OCT is */
+        pl_stop();
+        render(SEC / 2u);
+        pl_start();
+        ids2 = 0;
+        out2 = 0;
+        for (i = 0; i < 20u * 63u; i++) {
+            uint32_t k;
+            host_frame();
+            host_render(buf, 704u);
+            for (k = 0; k < pl.n; k++) {
+                if (pl.id[k] < -39 || pl.id[k] > -13)
+                    out2++;
+                else
+                    ids2 |= 1ull << (pl.id[k] + 39);
+            }
+        }
+        check("KEYS AT OCT -2 (at OCT 0): only steps -39..-13", out2 == 0u && __builtin_popcountll(ids2) > 6);
+        {   /* INTERVAL 5 over LOW..HIGH -39..+39: only the chain of fourths through C4 (..., -10, -5, 0, 5, 10, ...) */
+            uint32_t bad = 0, used = 0, low = 0, high = 0;
+            uint8_t seen[STEP_N] = {0};
+            set.pl_win = 0;
+            set.pl_from = PL_FROM_BOUNDS;
+            set.pl_lo = STEP_LO;
+            set.pl_hi = STEP_HI;
+            set.pl_int = 5;
+            set.pl_max = 10;
+            pl_stop();
+            render(SEC / 2u);
+            pl_start();
+            for (i = 0; i < 20u * 63u; i++) {
+                uint32_t k;
+                host_frame();
+                host_render(buf, 704u);
+                for (k = 0; k < pl.n; k++) {
+                    bad += ((pl.id[k] % 5) + 5) % 5 != 0;
+                    seen[pl.id[k] - STEP_LO] = 1;
+                }
+            }
+            for (i = 0; i < STEP_N; i++)
+                if (seen[i]) {
+                    used++;
+                    low += (int32_t)i + STEP_LO < 0;
+                    high += (int32_t)i + STEP_LO > 0;
+                }
+            check("INTERVAL 5: only steps a multiple of 5 from C4, low and high alike", bad == 0u && used > 8u &&
+                  low > 0u && high > 0u);
+            set.pl_int = 13;                     /* the octaves of C4 only: -39, -26, -13, 0 (yours), 13, 26, 39 */
+            pl_stop();
+            render(SEC / 2u);
+            pl_start();
+            bad = 0;
+            for (i = 0; i < 10u * 63u; i++) {
+                uint32_t k;
+                host_frame();
+                host_render(buf, 704u);
+                for (k = 0; k < pl.n; k++)
+                    bad += pl.id[k] % 13 != 0 || pl.id[k] == 0;
+            }
+            check("INTERVAL 13: only C4's octaves, your C4 left alone", bad == 0u);
+            set.pl_int = 1;
+            set.pl_lo = -2;
+            set.pl_hi = 2;
+        }
+        set.pl_win = 0;
+        set.pl_from = PL_FROM_BOUNDS;
+        set.pl_max = 3;
+        pl_stop();                               /* a clean start for the next checks: LOW..HIGH again */
+        render(SEC / 2u);
+        pl_start();
+    }
+    check("the player: sounding most of the time", seen > 20u * 63u * 3u / 4u);
+    {   /* a tap on one of its notes takes it over */
+        int32_t id;
+        while (!pl.n) {
+            host_frame();
+            host_render(buf, 704u);
+        }
+        id = pl.id[0];
+        key((uint32_t)(id + KEY_MID));
+        for (i = 0; i < 6u * 63u; i++) {         /* 6 s: longer than its 3 s at most */
+            host_frame();
+            host_render(buf, 704u);
+        }
+        check("a key on one of its notes: yours now, still sounding after its time", latched_id(id) && !pl_take(id));
+        press(B_PLAY);
+        render(SEC / 2u);
+        check("PLAY again: the player stops, its notes fade; yours (two) stay", !pl.on && held() == 2u &&
+                                                                               latched_id(0) && latched_id(id) &&
+                                                                               !host_led[panel.btn[B_PLAY]]);
+        key((uint32_t)(id + KEY_MID));
+    }
+    {   /* every voice latched: the player waits, it never steals */
+        uint32_t k, steals = snd.pub_steals;
+        for (k = 0; k < 27u; k++)
+            if (k != 13u) {
+                key(k);
+                render(CTL * 4u);
+            }
+        press(B_PLAY);
+        for (i = 0; i < 4u * 63u; i++) {
+            host_frame();
+            host_render(buf, 704u);
+        }
+        check("27 drones latched: the player adds none, steals none", pl.n == 0u && snd.pub_steals == steals &&
+                                                                      held() == 27u);
+        press(B_HOME);
+        render(SEC / 2u);
+        check("HOME: everything off, the player too", !pl.on && held() == 0u);
+    }
+    press(B_EDIT);
+    press(B_EDIT);
+    quiet();
+}
+
+
+/* ---------------------------------------------------------------- record --- */
+static void record(void)
+{
+    host_boot();
+    set_defaults();
+    set.g_start = 123;
+    set.g_end = 456;
+    set.g_size = 7;
+    set.g_dens = 9;
+    set.g_scan = 2;
+    set.g_jitter = 44;
+    set.g_rev = 15;
+    set.g_detune = 20;
+    set.lfo_rate = 5;
+    set.pl_int = 5;
+    host_frame();
+    press(B_SAVE);
+    check("SAVE: saved", ui.saved == 1);
+    set_defaults();
+    data_load();
+    check("power-on: the saved settings", set.g_start == 123u && set.g_end == 456u && set.g_size == 7u &&
+                                          set.g_dens == 9u && set.g_scan == 2u && set.g_jitter == 44u &&
+                                          set.g_rev == 15u && set.g_detune == 20u && set.lfo_rate == 5u &&
+                                          set.pl_int == 5u);
+    host_press(B_SAVE, 1);
+    frames(40);
+    host_press(B_SAVE, 0);
+    host_frame();
+    check("SAVE held: the defaults, not saved", set.g_start == 0u && set.g_dens == 4u);
+    {
+        settings_t bad;
+        memset(&bad, 0xEE, sizeof bad);
+        store_save(SET_SLOT, APP_ID, &bad, sizeof bad);
+        data_load();
+        check("a damaged record: every value clamped", set.g_start <= G_POS_MAX && set.g_end <= G_POS_MAX &&
+                                                       set.g_size < G_SIZE_N && set.g_dens >= 1u &&
+                                                       set.g_dens <= G_DENS_MAX && set.g_scan < G_SCAN_N &&
+                                                       set.g_jitter <= 100u && set.g_detune <= G_DETUNE_MAX &&
+                                                       set.oct >= -2 && set.oct <= 2 && set.pl_int <= PL_INT_MAX);
+        store_save(SET_SLOT, 0x7A13ED0Fu, &bad, sizeof bad);   /* Thirteen's id */
+        data_load();
+        check("another app's record (Thirteen's): the defaults", set.g_dens == 4u && set.g_end == G_POS_MAX);
+    }
+}
+
+int main(void)
+{
+    if (system("mkdir -p build/shots") != 0)
+        return 1;
+    screen();
+    grains();
+    reverb();
+    lfo_page();
+    player();
+    record();
+    printf(failed ? "app test FAILED (%d)\n" : "app test passed\n", failed);
+    return failed != 0;
+}
