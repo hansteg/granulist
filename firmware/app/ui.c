@@ -205,7 +205,11 @@ static void wave_cols(void)
 
 static int32_t wave_x(uint32_t smp, uint32_t vs, uint32_t span)   /* a place's column (< 0, >= WAVE_W: off the view) */
 {
-    return (int32_t)(((int64_t)smp - (int64_t)vs) * WAVE_W / (int64_t)span);
+    uint64_t x;
+    if (smp < vs)                                /* (unsigned: the firmware's libc has no signed 64-bit divide) */
+        return -1;
+    x = (uint64_t)(smp - vs) * WAVE_W / span;
+    return x > 2u * WAVE_W ? 2 * WAVE_W : (int32_t)x;
 }
 
 static void draw_wave(void)                      /* the waveform: the sound's name, the zoom, START..END lit */
